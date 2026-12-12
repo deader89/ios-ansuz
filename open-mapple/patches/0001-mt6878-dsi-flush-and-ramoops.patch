@@ -1,0 +1,156 @@
+diff --git a/iokit/Kernel/arm/MappleFramebuffer.cpp b/iokit/Kernel/arm/MappleFramebuffer.cpp
+index a9034e2..6b28424 100644
+--- a/iokit/Kernel/arm/MappleFramebuffer.cpp
++++ b/iokit/Kernel/arm/MappleFramebuffer.cpp
+@@ -1363,6 +1363,34 @@ AppleCLCD::present(const uint8_t *rec, bool force, uint64_t jobs)
+ 	} else {
+ 		show(bufTarget(buf));
+ 	}
++	{
++		static int mtk6878_dsi_inited = 0;
++		static IOMemoryMap *mtk6878_dsi_map = NULL, *mtk6878_mutex_map = NULL;
++		static volatile uint32_t *mtk6878_dsi = NULL, *mtk6878_mutex = NULL;
++		if (!mtk6878_dsi_inited) {
++			mtk6878_dsi_inited = 1;
++			uint32_t fl = 0;
++			if (PE_parse_boot_argn("mtkdsi_flush", &fl, sizeof(fl)) && fl) {
++				IOMemoryDescriptor *md1 = IOMemoryDescriptor::withPhysicalAddress(0x1401a000ull, 0x1000, kIODirectionInOut);
++				IOMemoryDescriptor *md2 = IOMemoryDescriptor::withPhysicalAddress(0x14001000ull, 0x1000, kIODirectionInOut);
++				if (md1 != NULL) { mtk6878_dsi_map = md1->map(kIOMapInhibitCache); md1->release(); }
++				if (md2 != NULL) { mtk6878_mutex_map = md2->map(kIOMapInhibitCache); md2->release(); }
++				if (mtk6878_dsi_map != NULL) { mtk6878_dsi = (volatile uint32_t *)mtk6878_dsi_map->getVirtualAddress(); }
++				if (mtk6878_mutex_map != NULL) { mtk6878_mutex = (volatile uint32_t *)mtk6878_mutex_map->getVirtualAddress(); }
++			}
++		}
++		if (mtk6878_dsi != NULL && mtk6878_mutex != NULL) {
++			__asm__ volatile("dsb sy" ::: "memory");
++			if ((mtk6878_dsi[0x00c / 4] & (1u << 12)) == 0) {
++				mtk6878_mutex[0x020 / 4] = 1;
++				__asm__ volatile("dsb sy" ::: "memory");
++				mtk6878_dsi[0x000 / 4] = 0;
++				__asm__ volatile("dsb sy" ::: "memory");
++				mtk6878_dsi[0x000 / 4] = 1;
++				__asm__ volatile("dsb sy" ::: "memory");
++			}
++		}
++	}
+ 	IOLockUnlock(fScanLock);
+ 	fGpuTicks = 0;
+ 	return true;
+@@ -1523,6 +1551,10 @@ mapple_fb_panic_show(void)
+ bool
+ AppleCLCD::dispMap(void)
+ {
++	uint32_t dsi_flush = 0;
++	if (PE_parse_boot_argn("mtkdsi_flush", &dsi_flush, sizeof(dsi_flush)) && dsi_flush) {
++		return false;
++	}
+ 	static const uint64_t pa[10] = { DISP_OVL0_PA, DISP_OVL0_2L_PA, SMI_LARB0_PA, SMI_LARB1_PA, DISP_DSI0_PA, DISP_CCORR0_PA,
+ 		DISP_MMSYS_PA, DISP_MUTEX_PA, DISP_RDMA0_PA, DISP_RSZ0_PA };
+ 	for (int i = 0; i < (fRszArg != 0 ? 10 : 6); i++) {
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index 5ea8005..1bb7de5 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -721,6 +721,50 @@ static volatile uint32_t *fbcon_base;
+ static uint32_t fbcon_width, fbcon_height, fbcon_stride;
+ static uint32_t fbcon_cols, fbcon_rows, fbcon_col, fbcon_row;
+ 
++static volatile uint32_t *fbcon_mtk_dsi;
++static volatile uint32_t *fbcon_mtk_mutex;
++static volatile uint8_t *fbcon_ramoops;
++static uint32_t fbcon_ramoops_pos;
++
++static void
++fbcon_ramoops_putc(uint8_t c)
++{
++	if (fbcon_ramoops == NULL) {
++		return;
++	}
++	volatile uint32_t *hdr = (volatile uint32_t *)fbcon_ramoops;
++	const uint32_t cap = 0x40000 - 12;
++	if (hdr[0] != 0x43474244u) {
++		hdr[0] = 0x43474244u;
++		hdr[1] = 0;
++		hdr[2] = 0;
++		fbcon_ramoops_pos = 0;
++	}
++	fbcon_ramoops[12 + fbcon_ramoops_pos] = c;
++	fbcon_ramoops_pos = (fbcon_ramoops_pos + 1) % cap;
++	hdr[1] = fbcon_ramoops_pos;
++	if (hdr[2] < cap) {
++		hdr[2] = hdr[2] + 1;
++	}
++}
++
++static void
++fbcon_mtk_dsi_flush(void)
++{
++	if (fbcon_mtk_dsi == NULL || fbcon_mtk_mutex == NULL) {
++		return;
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	if ((fbcon_mtk_dsi[0x00c / 4] & (1u << 12)) == 0) {
++		fbcon_mtk_mutex[0x020 / 4] = 1;
++		__asm__ volatile("dsb sy" ::: "memory");
++		fbcon_mtk_dsi[0x000 / 4] = 0;
++		__asm__ volatile("dsb sy" ::: "memory");
++		fbcon_mtk_dsi[0x000 / 4] = 1;
++		__asm__ volatile("dsb sy" ::: "memory");
++	}
++}
++
+ static void
+ fbcon_clear_row(uint32_t row)
+ {
+@@ -739,6 +783,7 @@ fbcon_newline(void)
+ 	fbcon_row = (fbcon_row + 1) % fbcon_rows;
+ 	fbcon_clear_row(fbcon_row);
+ 	fbcon_clear_row((fbcon_row + 1) % fbcon_rows);
++	fbcon_mtk_dsi_flush();
+ }
+ 
+ static void
+@@ -750,6 +795,7 @@ fbcon_init(void)
+ 	for (uint32_t r = 0; r < fbcon_rows; r++) {
+ 		fbcon_clear_row(r);
+ 	}
++	fbcon_mtk_dsi_flush();
+ }
+ 
+ static unsigned int
+@@ -768,6 +814,7 @@ void (*mapple_fb_panic_hook)(void);
+ static void
+ fbcon_transmit_data(uint8_t c)
+ {
++	fbcon_ramoops_putc(c);
+ 	if (mapple_console_muted && !panic_active()) {
+ 		return;                 /* kprintf comes straight here, not through the muted console */
+ 	}
+@@ -832,6 +879,7 @@ fbcon_probe(void)
+ 	uint64_t const *reg;
+ 	uint32_t const *val;
+ 	unsigned int size;
++	uint32_t dsi_flush = 0;
+ 
+ 	if (SecureDTFindEntry("name", "mapple-fbcon", &entry) != kSuccess ||
+ 	    SecureDTGetProperty(entry, "reg", (void const **)&reg, &size) != kSuccess || size < 16) {
+@@ -852,6 +900,18 @@ fbcon_probe(void)
+ 	early_console_mark(17, "fbcon config read; mapping");
+ 	fbcon_base = (volatile uint32_t *)ml_io_map_wcomb(reg[0], reg[1]);
+ 	early_console_mark(18, "fbcon mapping returned");
++	if (PE_parse_boot_argn("mtkdsi_flush", &dsi_flush, sizeof(dsi_flush)) && dsi_flush) {
++		fbcon_mtk_dsi = (volatile uint32_t *)ml_io_map(0x1401a000ull, 0x1000);
++		fbcon_mtk_mutex = (volatile uint32_t *)ml_io_map(0x14001000ull, 0x1000);
++		fbcon_ramoops = (volatile uint8_t *)ml_io_map_wcomb(0x480af000ull, 0x40000);
++		if (fbcon_ramoops != NULL) {
++			volatile uint32_t *hdr = (volatile uint32_t *)fbcon_ramoops;
++			hdr[0] = 0x43474244u;
++			hdr[1] = 0;
++			hdr[2] = 0;
++			fbcon_ramoops_pos = 0;
++		}
++	}
+ 	if (fbcon_base != NULL) {
+ 		register_serial_functions(&mapple_fbcon_serial_functions);
+ 	}
