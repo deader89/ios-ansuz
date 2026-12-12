@@ -1,0 +1,21 @@
+From: Open Mapple / ios-ansuz
+Subject: [PATCH] OSKext::iokitDaemonAvailable: return false (unblocks MobileGestalt / lsd)
+
+iOS has no macOS kernelmanagerd daemon; returning true keeps IOKit matching
+permanently busy so MobileGestalt (_MGWaitForDevices) and lsd hang forever.
+
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -1484,6 +1484,12 @@
+ 	int notused;
+ 	if (PE_parse_boot_argn("-restore", &notused, sizeof(notused))) {
+ 		return false;
+ 	}
++#if defined(SWEET)
++	int sweetiokitd = 0;
++	if (!PE_parse_boot_argn("sweetiokitd", &sweetiokitd, sizeof(sweetiokitd)) || !sweetiokitd) {
++		return false;
++	}
++#endif
+ 	return true;
+ }

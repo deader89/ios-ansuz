@@ -90,6 +90,8 @@ def build(seed=None, qemu=False, highmem=False):
         ('firmware-version', cstr('ansuz-shim')),
         ('system-firmware-version', cstr('ansuz-shim')),
         ('boot-manifest-hash', BOOT_MANIFEST_HASH),
+        ('mac-address-wifi0', bytes([0x02, 0x45, 0x54, 0x00, 0x00, 0x01])),
+        ('mac-address-bluetooth0', bytes([0x02, 0x45, 0x54, 0x00, 0x00, 0x02])),
         ('crypto-hash-method', cstr('sha2-384')),
         ('display-scale', u32(3)),
         ('unique-chip-id', struct.pack('<Q', ANSUZ_ECID)),
