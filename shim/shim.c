@@ -292,7 +292,141 @@ static void test_smp(void)
 	con_hex2("SMP", "mask=", ok, "c0=", (uint32_t)rsr("mpidr_el1"));
 }
 
-static void probe_ufs(void)
+#define MTK_SIP_UFS_CONTROL	0xc2000276UL
+
+static uint32_t ufs_uic(uint32_t cmd, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t *out3)
+{
+	wr32(UFSHCI_BASE + 0x20, 0xffffffffu);
+	wr32(UFSHCI_BASE + 0x94, arg1);
+	wr32(UFSHCI_BASE + 0x98, arg2);
+	wr32(UFSHCI_BASE + 0x9c, arg3);
+	wr32(UFSHCI_BASE + 0x90, cmd);
+	for (int i = 0; i < 1000 && !(rd32(UFSHCI_BASE + 0x20) & (1u << 10)); i++)
+		delay_ms(1);
+	if (out3)
+		*out3 = rd32(UFSHCI_BASE + 0x9c);
+	return rd32(UFSHCI_BASE + 0x98) & 0xffu;
+}
+
+static uint8_t ufs_utrl[4096] __attribute__((aligned(4096)));
+static uint8_t ufs_ucd[4096] __attribute__((aligned(4096)));
+
+static int ufs_exec_upiu(uint32_t dw0, const uint8_t *req32, uint8_t *rsp32)
+{
+	volatile uint32_t *utrd = (volatile uint32_t *)ufs_utrl;
+	volatile uint8_t *ucd = (volatile uint8_t *)ufs_ucd;
+	uint64_t ucd_pa = (uint64_t)(uintptr_t)ufs_ucd;
+
+	for (int i = 0; i < 8; i++)
+		utrd[i] = 0;
+	for (int i = 0; i < 1024; i++)
+		ucd[i] = 0;
+	for (int i = 0; i < 32; i++)
+		ucd[i] = req32[i];
+
+	utrd[0] = dw0;
+	utrd[2] = 0x0f; /* OCS invalid */
+	utrd[4] = (uint32_t)ucd_pa;
+	utrd[5] = (uint32_t)(ucd_pa >> 32);
+	utrd[6] = ((512u / 4) << 16) | (512u / 4);
+	utrd[7] = 0;
+
+	__asm__ volatile("dsb sy" ::: "memory");
+	wr32(UFSHCI_BASE + 0x20, 0xffffffffu);
+	wr32(UFSHCI_BASE + 0x58, 1u); /* UTRLDBR slot 0 */
+	for (int i = 0; i < 2000 && (rd32(UFSHCI_BASE + 0x58) & 1u); i++)
+		delay_ms(1);
+	__asm__ volatile("dsb sy" ::: "memory");
+	if (rd32(UFSHCI_BASE + 0x58) & 1u) {
+		wr32(UFSHCI_BASE + 0x5c, ~1u);
+		return -1;
+	}
+	uint32_t ocs = utrd[2] & 0xffu;
+	for (int i = 0; i < 32; i++)
+		rsp32[i] = ucd[512 + i];
+	return (int)ocs;
+}
+
+static int ufs_init_device(void)
+{
+	uint64_t utrl_pa = (uint64_t)(uintptr_t)ufs_utrl;
+	uint8_t req[32], rsp[32];
+
+	wr32(UFSHCI_BASE + 0x24, 0); /* IE = 0 */
+	wr32(UFSHCI_BASE + 0x20, 0xffffffffu);
+	wr32(UFSHCI_BASE + 0x60, 0); /* UTRLRSR = 0 */
+	wr32(UFSHCI_BASE + 0x50, (uint32_t)utrl_pa);
+	wr32(UFSHCI_BASE + 0x54, (uint32_t)(utrl_pa >> 32));
+	wr32(UFSHCI_BASE + 0x60, 1); /* UTRLRSR = 1 */
+
+	/* 1. NOP OUT (0x00) -> expect NOP IN (0x20) */
+	int nop_ok = 0;
+	for (int t = 0; t < 20; t++) {
+		for (int i = 0; i < 32; i++) req[i] = 0;
+		req[0] = 0x00;
+		req[3] = (uint8_t)(t + 1);
+		int ocs = ufs_exec_upiu(1u << 28, req, rsp);
+		if (ocs == 0 && rsp[0] == 0x20) {
+			nop_ok = 1;
+			break;
+		}
+		con_hex2("UFS NOP", "ocs=", (uint32_t)ocs, "rsp=", rsp[0]);
+		delay_ms(10);
+	}
+	if (!nop_ok)
+		return 0;
+
+	/* 2. SET_FLAG fDeviceInit (query 0x16, func 0x81=std write, opcode 0x06, idn 0x01) */
+	for (int i = 0; i < 32; i++) req[i] = 0;
+	req[0] = 0x16;
+	req[3] = 0x20;
+	req[5] = 0x81; /* QUERY_FUNC_STD_WRITE_REQUEST */
+	req[12] = 0x06; /* UPIU_QUERY_OPCODE_SET_FLAG */
+	req[13] = 0x01; /* QUERY_FLAG_IDN_FDEVICEINIT */
+	int ocs = ufs_exec_upiu(1u << 28, req, rsp);
+	con_hex2("UFS INI", "ocs=", (uint32_t)ocs, "rsp=", ((uint32_t)rsp[0] << 8) | rsp[6]);
+	if (ocs != 0 || rsp[0] != 0x36 || rsp[6] != 0)
+		return 0;
+
+	/* 3. Poll READ_FLAG fDeviceInit (opcode 0x05, idn 0x01) until value == 0 */
+	int init_done = 0;
+	for (int t = 0; t < 100; t++) {
+		for (int i = 0; i < 32; i++) req[i] = 0;
+		req[0] = 0x16;
+		req[3] = (uint8_t)(0x30 + t);
+		req[5] = 0x01; /* QUERY_FUNC_STD_READ_REQUEST */
+		req[12] = 0x05; /* UPIU_QUERY_OPCODE_READ_FLAG */
+		req[13] = 0x01; /* QUERY_FLAG_IDN_FDEVICEINIT */
+		ocs = ufs_exec_upiu(1u << 28, req, rsp);
+		if (ocs == 0 && rsp[0] == 0x36 && rsp[6] == 0 && rsp[23] == 0) {
+			init_done = 1;
+			break;
+		}
+		delay_ms(10);
+	}
+	con_hex2("UFS RDY", "done=", (uint32_t)init_done, "val=", rsp[23]);
+	if (!init_done)
+		return 0;
+
+	/* 4. Clear Unit Attention on LUN 2 via TEST UNIT READY */
+	for (int t = 0; t < 10; t++) {
+		for (int i = 0; i < 32; i++) req[i] = 0;
+		req[0] = 0x01; /* COMMAND UPIU */
+		req[2] = 2;    /* LUN 2 (/dev/block/sdc) */
+		req[3] = (uint8_t)(0x90 + t);
+		ocs = ufs_exec_upiu((1u << 28) | (1u << 24), req, rsp);
+		if (ocs == 0 && rsp[0] == 0x21 && rsp[6] == 0 && rsp[7] == 0) {
+			con_str("UFS TUR", "LUN 2 READY!");
+			break;
+		}
+		delay_ms(5);
+	}
+
+	wr32(UFSHCI_BASE + 0x60, 0); /* stop shim UTRL cleanly for XNU */
+	return 1;
+}
+
+static int probe_ufs(void)
 {
 	stage = "ufs probe";
 	uint32_t ver = rd32(UFSHCI_BASE + UFSHCI_REG_VER);
@@ -300,7 +434,49 @@ static void probe_ufs(void)
 	uint32_t hcs = rd32(UFSHCI_BASE + UFSHCI_REG_HCS);
 	uint32_t hce = rd32(UFSHCI_BASE + UFSHCI_REG_HCE);
 	con_hex2("UFS VER", "ver=", ver, "cap=", cap);
-	con_hex2("UFS HCS", "hcs=", hcs, "hce=", hce);
+	con_hex2("UFS PRE", "hcs=", hcs, "hce=", hce);
+
+	if ((hce & 1) && (hcs & 3) == 3)
+		return 1;
+
+	/* MediaTek MT6878 UFS power + RST_n pulse via TF-A SiP SMC */
+	smc(MTK_SIP_UFS_CONTROL, 1u << 0, 1, 0); /* VA09_PWR_CTRL on */
+	smc(MTK_SIP_UFS_CONTROL, 1u << 3, 1, 1); /* REF_CLK_NOTIFICATION on */
+	smc(MTK_SIP_UFS_CONTROL, 1u << 1, 0, 0); /* DEVICE_RESET low */
+	wr32(UFSHCI_BASE + UFSHCI_REG_HCE, 0);
+	delay_ms(1);
+	smc(MTK_SIP_UFS_CONTROL, 1u << 1, 1, 0); /* DEVICE_RESET high */
+	delay_ms(15);
+
+	wr32(UFSHCI_BASE + UFSHCI_REG_HCE, 1);
+	for (int i = 0; i < 1000 && !(rd32(UFSHCI_BASE + UFSHCI_REG_HCE) & 1); i++)
+		delay_ms(1);
+	hce = rd32(UFSHCI_BASE + UFSHCI_REG_HCE);
+	hcs = rd32(UFSHCI_BASE + UFSHCI_REG_HCS);
+	con_hex2("UFS HCE", "hcs=", hcs, "hce=", hce);
+	if (!(hce & 1))
+		return 0;
+
+	/* ufs_mtk_pre_link: LPM off, host TX LCC off, deep stall off */
+	uint32_t r1 = ufs_uic(0x02, 0xd0a8u << 16, 0, 0, 0);
+	uint32_t r2 = ufs_uic(0x02, 0x155eu << 16, 0, 0, 0);
+	uint32_t spc = 0;
+	ufs_uic(0x01, 0xd0a6u << 16, 0, 0, &spc);
+	uint32_t r3 = ufs_uic(0x02, 0xd0a6u << 16, 0, spc & ~(1u << 6), 0);
+	con_hex2("UFS MIB", "r12=", (r1 << 16) | r2, "r3=", (r3 << 16) | (spc & 0xffff));
+
+	/* Standard JEDEC UIC DME_LINKSTARTUP (0x16) */
+	for (int tries = 0; tries < 3; tries++) {
+		uint32_t rc = ufs_uic(0x16, 0, 0, 0, 0);
+		uint32_t is = rd32(UFSHCI_BASE + 0x20);
+		hcs = rd32(UFSHCI_BASE + UFSHCI_REG_HCS);
+		con_hex2("UFS LNK", "is=", is, "rc=", rc);
+		con_hex2("UFS PST", "hcs=", hcs, "hce=", rd32(UFSHCI_BASE + UFSHCI_REG_HCE));
+		if (rc == 0 && (hcs & 3) == 3)
+			return ufs_init_device();
+		delay_ms(5);
+	}
+	return 0;
 }
 
 void shim_main(uint64_t dtb, uint64_t boot_el)
@@ -334,6 +510,12 @@ void shim_main(uint64_t dtb, uint64_t boot_el)
 		con_fb = (volatile uint32_t *)(uintptr_t)vfb.fb_base;
 	}
 
+	stage = "ufs bringup";
+	if (!probe_ufs()) {
+		con_str("UFS", "link startup failed");
+		reset_after(2);
+	}
+
 	stage = "loader";
 	const char *lerr = loader_boot((uintptr_t)dtb, has_fb ? vfb.fb_base : 0);
 	con_str("LOADER", lerr ? lerr : "unknown");
@@ -349,6 +531,5 @@ void shim_main(uint64_t dtb, uint64_t boot_el)
 	stage = "done";
 	(void)test_smp;
 	(void)test_gic;
-	(void)probe_ufs;
 	reset_after(5);
 }
