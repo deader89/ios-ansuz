@@ -1,0 +1,252 @@
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 71f819d..12f0f24 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1964,19 +1964,16 @@ init_ptpages(tt_entry_t *tt, vm_map_address_t start, vm_map_address_t end, bool
+ #define ARM64_PHYSMAP_ALIGNMENT_PADDING (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE)
+ #endif
+ 
+-#if defined(MT6781) && defined(VIVA_EARLY_CONSOLE)
+-/*
+- * The reserved low-globals/kernel region is excluded from VM allocation.
+- * Use the otherwise empty 32MB block above low globals and below gVirtBase
+- * for a Normal-NC framebuffer alias that survives bootstrap TTBR0 teardown.
+- */
+-#define EARLY_CONSOLE_FB_VA (VM_MIN_KERNEL_ADDRESS + ARM_TT_L2_SIZE)
++#if defined(MT6781)
++#define EARLY_CONSOLE_FB_VA  (VM_MIN_KERNEL_ADDRESS + ARM_TT_L2_SIZE)
++#define EARLY_CONSOLE_DSI_VA (VM_MIN_KERNEL_ADDRESS + 2 * ARM_TT_L2_SIZE)
+ 
+ static void
+ early_console_map_final(void)
+ {
+ 	const vm_map_address_t va = EARLY_CONSOLE_FB_VA;
+-	assert(va + ARM_TT_L2_SIZE <= gVirtBase);
++	const vm_map_address_t dsi_va = EARLY_CONSOLE_DSI_VA;
++	assert(dsi_va + ARM_TT_L2_SIZE <= gVirtBase);
+ 	tt_entry_t l1 = cpu_tte[(va & ARM_TT_L1_INDEX_MASK) >> ARM_TT_L1_SHIFT];
+ 	assert((l1 & (ARM_TTE_VALID | ARM_TTE_TYPE_MASK)) == (ARM_TTE_VALID | ARM_TTE_TYPE_TABLE));
+ 	tt_entry_t *l2 = (tt_entry_t *)phystokv(l1 & ARM_TTE_TABLE_MASK);
+@@ -1986,6 +1983,12 @@ early_console_map_final(void)
+ 	    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
+ 	    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_DISABLE) |
+ 	    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
++	tt_entry_t *dslot = &l2[(dsi_va & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT];
++	assert(*dslot == ARM_TTE_EMPTY);
++	*dslot = EARLY_CONSOLE_DSI_BLOCK | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
++	    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
++	    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_DISABLE) |
++	    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
+ 	__asm__ volatile("dsb ishst" ::: "memory");
+ }
+ #endif
+@@ -2323,7 +2326,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 
+ 	arm_set_user_tbi();
+ 
+-#if defined(MT6781) && defined(VIVA_EARLY_CONSOLE)
++#if defined(MT6781)
+ 	/* phystokv() must still refer to the bootstrap aperture here. */
+ 	early_console_map_final();
+ #endif
+@@ -2332,9 +2335,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 
+ 	ml_enable_monitor();
+ 
+-#if defined(MT6781) && defined(VIVA_EARLY_CONSOLE)
++#if defined(MT6781)
+ 	/* The final TTBR1 is live; leave the outgoing VA=PA framebuffer alias. */
+-	early_console_relocate(EARLY_CONSOLE_FB_VA + (EARLY_CONSOLE_FB_PHYS - EARLY_CONSOLE_FB_BLOCK));
++	early_console_relocate(EARLY_CONSOLE_FB_VA + (EARLY_CONSOLE_FB_PHYS - EARLY_CONSOLE_FB_BLOCK),
++	    EARLY_CONSOLE_DSI_VA);
+ #endif
+ 	set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK);
+ 
+diff --git a/osfmk/arm64/early_console.c b/osfmk/arm64/early_console.c
+index cbf21b5..df4f9ca 100644
+--- a/osfmk/arm64/early_console.c
++++ b/osfmk/arm64/early_console.c
+@@ -7,11 +7,12 @@
+  */
+ #include <arm64/early_console.h>
+ 
+-#if defined(MT6781) && defined(VIVA_EARLY_CONSOLE)
++#if defined(MT6781)
+ #include <stdint.h>
+ #include <kern/misc_protos.h>
+ 
+ static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)EARLY_CONSOLE_FB_PHYS;
++static volatile uint32_t *early_dsi_blk = (volatile uint32_t *)(uintptr_t)EARLY_CONSOLE_DSI_BLOCK;
+ #define EARLY_FB early_fb
+ #define EARLY_WIDTH 1080u
+ #define EARLY_HEIGHT EARLY_CONSOLE_FB_ROWS
+@@ -28,6 +29,22 @@ extern unsigned char iso_font[256 * 16];
+ static unsigned int early_row, early_col;
+ static unsigned int early_started, early_disabled, early_panicking;
+ 
++static void
++early_dsi_flush(void)
++{
++	volatile uint32_t *dsi = early_dsi_blk + (0x1a000u / 4);
++	volatile uint32_t *mtx = early_dsi_blk + (0x01000u / 4);
++	__asm__ volatile("dsb sy" ::: "memory");
++	if ((dsi[0x00c / 4] & (1u << 12)) == 0) {
++		mtx[0x020 / 4] = 1;
++		__asm__ volatile("dsb sy" ::: "memory");
++		dsi[0x000 / 4] = 0;
++		__asm__ volatile("dsb sy" ::: "memory");
++		dsi[0x000 / 4] = 1;
++		__asm__ volatile("dsb sy" ::: "memory");
++	}
++}
++
+ static void
+ early_console_clear_row(void)
+ {
+@@ -57,6 +74,7 @@ early_console_putc(char c)
+ 		early_col = 0;
+ 		early_row = (early_row + 1) % EARLY_ROWS;
+ 		early_console_clear_row();
++		early_dsi_flush();
+ 		if (c == '\n') {
+ 			return;
+ 		}
+@@ -99,7 +117,7 @@ early_console_mark(unsigned int stage, const char *label)
+ 		}
+ 	}
+ 	__asm__ volatile("dsb sy" ::: "memory");
+-	early_console_string("MT6781 EARLY ");
++	early_console_string("MT6878 EARLY ");
+ 	if (stage >= 10) {
+ 		early_console_putc((char)('0' + stage / 10));
+ 	}
+@@ -122,14 +140,15 @@ early_console_panic(const char *fmt, va_list *args)
+ 	_doprnt(fmt, &copy, early_console_putc, 16);
+ 	va_end(copy);
+ 	early_console_putc('\n');
+-	__asm__ volatile("dsb sy" ::: "memory");
++	early_dsi_flush();
+ }
+ 
+ void
+-early_console_relocate(uint64_t base)
++early_console_relocate(uint64_t fb_base, uint64_t dsi_base)
+ {
+ 	early_console_mark(8, "leaving bootstrap TTBR0");
+-	early_fb = (volatile uint32_t *)(uintptr_t)base;
++	early_fb = (volatile uint32_t *)(uintptr_t)fb_base;
++	early_dsi_blk = (volatile uint32_t *)(uintptr_t)dsi_base;
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	early_console_mark(9, "kernel framebuffer VA live");
+ }
+diff --git a/osfmk/arm64/early_console.h b/osfmk/arm64/early_console.h
+index 2406ce2..6be48b7 100644
+--- a/osfmk/arm64/early_console.h
++++ b/osfmk/arm64/early_console.h
+@@ -7,22 +7,16 @@
+ #include <stdint.h>
+ 
+ /* viva only: on spaced 0x7bc10000 is TEE memory (secure only), so a spaced build leaves this out */
+-#if defined(MT6781) && defined(VIVA_EARLY_CONSOLE)
+-/*
+- * MT6781: LK's video-mode framebuffer, ARGB8888, pitch 1088 px. It is
+- * not 32MB-aligned, so the early console maps only the L2 block holding its
+- * start and uses the rows that fit inside that block. The block also covers
+- * part of the TEE carve-out (0x7aa00000-), so it is mapped as Device memory:
+- * no speculative reads into secure DRAM.
+- */
+-#define EARLY_CONSOLE_FB_PHYS     0x7bc10000ULL
+-#define EARLY_CONSOLE_FB_BLOCK    0x7a000000ULL
++#if defined(MT6781)
++#define EARLY_CONSOLE_FB_PHYS     0xfe20f000ULL
++#define EARLY_CONSOLE_FB_BLOCK    0xfe000000ULL
++#define EARLY_CONSOLE_DSI_BLOCK   0x14000000ULL
+ #define EARLY_CONSOLE_FB_ROWBYTES 4352u
+-#define EARLY_CONSOLE_FB_ROWS     948u
++#define EARLY_CONSOLE_FB_ROWS     2400u
+ void early_console_mark(unsigned int stage, const char *label);
+ void early_console_putc(char c);
+ void early_console_panic(const char *fmt, va_list *args);
+-void early_console_relocate(uint64_t base);
++void early_console_relocate(uint64_t fb_base, uint64_t dsi_base);
+ void early_console_disable(void);
+ #else
+ static inline void early_console_mark(unsigned int stage, const char *label)
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 9eed147..fb3d82f 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -513,9 +513,9 @@ LEXT(start_first_cpu)
+ 	mov		x20, x0
+ 	mov		x21, #0
+ 
+-#if defined(MT6781) && defined(VIVA_EARLY_CONSOLE)
+-	/* Stage 0: white 64x32 band, no stack or page tables needed. */
+-	MOV64	x0, (0x7bc10000 + 2368 * 4352)	/* viva LK framebuffer, pitch 1088 px */
++#if defined(MT6781)
++	/* Stage 0: white 64x32 band on MT6878 FB + DSI flush, no stack or page tables needed. */
++	MOV64	x0, (0xfe20f000 + 2368 * 4352)
+ 	mov		w1, #-1
+ 	mov		x2, #32
+ 	mov		x4, #4352
+@@ -530,6 +530,15 @@ Lmapple_mark_pixel:
+ 	subs	x2, x2, #1
+ 	b.ne	Lmapple_mark_row
+ 	dsb		sy
++	MOV64	x0, 0x14001020
++	mov		w1, #1
++	str		w1, [x0]
++	dsb		sy
++	MOV64	x0, 0x1401a000
++	str		wzr, [x0]
++	dsb		sy
++	str		w1, [x0]
++	dsb		sy
+ #endif
+ 
+ 	// Set low reset vector before attempting any loads
+@@ -678,21 +687,22 @@ Lkernelcache_base_found:
+ 	lsr		x5,  x24, #(ARM_TT_L2_SHIFT)
+ 	create_bootstrap_mapping x14, x15, x5, x3, x2, x9, x10, x11, x12, x13
+ 
+-#if defined(MT6781) && defined(VIVA_EARLY_CONSOLE)
+-	/*
+-	 * Splash framebuffer: one 32MB Device block in the EXISTING V=P
+-	 * L2 table. Both framebuffer and RAM use L1 index 0; another call to
+-	 * create_bootstrap_mapping would replace the RAM L2 table.
+-	 * MT6781 uses 16K pages and all bring-up RAM is below 4GB, so the first
+-	 * V=P L2 page is bootstrap_pagetables + 2*PGBYTES.
+-	 */
+-	MOV64	x10, 0x7a000000	/* 32MB block holding the viva framebuffer start */
++#if defined(MT6781)
++	/* Map MT6878 splash FB (0xfe000000) and DSI/MUTEX (0x14000000) in existing V=P L2 table (L1[0] covers 0..64GB). */
++	MOV64	x10, 0xfe000000
+ 	MOV64	x11, (ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_DISABLE) | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX)
+ 	orr		x11, x11, x10
+ 	and		x12, x10, #(ARM_TT_L2_INDEX_MASK)
+ 	lsr		x12, x12, #(ARM_TT_L2_SHIFT)
+ 	add		x13, x25, #(2 * PGBYTES)
+ 	str		x11, [x13, x12, lsl #TTE_SHIFT]
++
++	MOV64	x10, 0x14000000
++	MOV64	x11, (ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_DISABLE) | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX)
++	orr		x11, x11, x10
++	and		x12, x10, #(ARM_TT_L2_INDEX_MASK)
++	lsr		x12, x12, #(ARM_TT_L2_SHIFT)
++	str		x11, [x13, x12, lsl #TTE_SHIFT]
+ #endif
+ 
+ 	/* Ensure TTEs are visible */
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 01204dc..1504986 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1072,7 +1072,7 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ {
+ #pragma clang diagnostic pop
+ 
+-#if defined(MT6781) && defined(VIVA_EARLY_CONSOLE)
++#if defined(MT6781)
+ 	/* No CPU/thread/debugger state is required for this first panic copy. */
+ 	early_console_panic(panic_format_str, panic_args);
+ #endif
