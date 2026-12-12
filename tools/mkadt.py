@@ -155,6 +155,13 @@ def build(seed=None, qemu=False, highmem=False):
             ('canvas-width', u32(1125)),
             ('canvas-height', u32(2436)),
         ]),
+        node('wlan', [
+            ph(),
+            ('device_type', cstr('wlan')),
+            ('compatible', cstr('ansuz,wlan')),
+            ('local-mac-address', bytes([0x02, 0x45, 0x54, 0x00, 0x00, 0x01])),
+            ('wifi-vendor', cstr('Murata')),
+        ]),
     ])
 
     fbcon = node('sweet-fbcon', [

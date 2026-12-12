@@ -1,0 +1,157 @@
+From: ios-ansuz / Open Mapple
+Subject: [PATCH] Add AppleMobileFileIntegrity and IONetworkController (AnsuzWLAN) stubs
+
+Unblocks MobileGestalt WifiAddress/UDID lookups (which otherwise wait 5s per
+lookup for IONetworkController in lsd, stalling SpringBoard for 10+ minutes)
+and provides AppleMobileFileIntegrity selector 6 (trust cache pass) for
+ExtensionFoundation / lsd.
+
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -16,6 +16,7 @@
+ iokit/Kernel/arm/SweetSurface.cpp                                optional iokitcpp
+ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
++iokit/Kernel/arm/AnsuzStubs.cpp                                  optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -80,6 +80,17 @@
+     "   {"
+     "     'IOClass'         = SweetBattery;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = SweetBattery;"
+     "   },"
++    "   {"
++    "     'IOClass'         = AppleMobileFileIntegrity;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = AppleMobileFileIntegrity;"
++    "   },"
++    "   {"
++    "     'IOClass'         = AnsuzWLAN;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'ansuz,wlan';"
++    "     'IOProbeScore'    = 10000:32;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+--- /dev/null
++++ b/iokit/Kernel/arm/AnsuzStubs.cpp
+@@ -0,0 +1,119 @@
++/*
++ * Built-in AppleMobileFileIntegrity and IONetworkController (AnsuzWLAN) stubs.
++ * Adapted from Open Mapple (MappleAMFI.cpp / MT6631WLAN.cpp) for SWEET/Ansuz.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++#include <libkern/c++/OSData.h>
++#include <libkern/c++/OSBoolean.h>
++#include <sys/proc.h>
++
++/* ---- AppleMobileFileIntegrity ---- */
++
++class AppleMobileFileIntegrity : public IOService {
++	OSDeclareDefaultStructors(AppleMobileFileIntegrity);
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(AppleMobileFileIntegrity, IOService);
++
++bool
++AppleMobileFileIntegrity::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	setProperty(kIOUserClientClassKey, "AppleMobileFileIntegrityUserClient");
++	registerService();
++	IOLog("ANSUZ AMFI: AppleMobileFileIntegrity registered\n");
++	return true;
++}
++
++class AppleMobileFileIntegrityUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(AppleMobileFileIntegrityUserClient);
++public:
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target,
++	    void *reference) APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(AppleMobileFileIntegrityUserClient, IOUserClient);
++
++IOReturn
++AppleMobileFileIntegrityUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AppleMobileFileIntegrityUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
++    __unused void *reference)
++{
++	IOReturn ret = (selector == 6) ? kIOReturnSuccess : kIOReturnUnsupported;
++	for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
++		args->scalarOutput[i] = 0;
++	}
++	return ret;
++}
++
++/* ---- IONetworkController / AnsuzWLAN ---- */
++
++class IONetworkController : public IOService {
++	OSDeclareDefaultStructors(IONetworkController);
++};
++OSDefineMetaClassAndStructors(IONetworkController, IOService);
++
++class IOEthernetController : public IONetworkController {
++	OSDeclareDefaultStructors(IOEthernetController);
++};
++OSDefineMetaClassAndStructors(IOEthernetController, IONetworkController);
++
++class IO80211Controller : public IOEthernetController {
++	OSDeclareDefaultStructors(IO80211Controller);
++};
++OSDefineMetaClassAndStructors(IO80211Controller, IOEthernetController);
++
++class AnsuzWLAN : public IO80211Controller {
++	OSDeclareDefaultStructors(AnsuzWLAN);
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(AnsuzWLAN, IO80211Controller);
++
++bool
++AnsuzWLAN::start(IOService *provider)
++{
++	if (!IO80211Controller::start(provider)) {
++		return false;
++	}
++	static const uint8_t default_mac[6] = { 0x02, 0x45, 0x54, 0x00, 0x00, 0x01 };
++	OSData *mac = OSDynamicCast(OSData, provider->getProperty("local-mac-address"));
++	if (mac != NULL && mac->getLength() == 6) {
++		setProperty("IOMACAddress", mac);
++	} else {
++		OSData *d = OSData::withBytes(default_mac, 6);
++		if (d != NULL) {
++			setProperty("IOMACAddress", d);
++			provider->setProperty("local-mac-address", d);
++			d->release();
++		}
++	}
++	setProperty("IOBuiltin", kOSBooleanTrue);
++	registerService();
++	IOLog("ANSUZ WLAN: IONetworkController registered on wlan\n");
++	return true;
++}
++
++#endif /* SWEET */
