@@ -1,0 +1,18 @@
+# Never commit Apple firmware, DMGs, rootfs images, device backups, or build outputs
+research/
+out/
+shim/out/
+xnu/out/
+*.dmg
+*.ipsw
+*.img
+*.simg
+*.adt
+*.dtb
+*.dts
+*.elf
+*.o
+*.bin
+*.gz
+*.lzfse
+__pycache__/
