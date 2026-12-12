@@ -122,7 +122,7 @@ and feeds touch events into SweetHIDTouch via sweet_hid_touch().
 +ansuz_msleep(uint32_t ms)
 +{
 +	uint64_t deadline;
-+	clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
 +	assert_wait_deadline((event_t)&g_started, THREAD_UNINT, deadline);
 +	thread_block(THREAD_CONTINUE_NULL);
 +}
