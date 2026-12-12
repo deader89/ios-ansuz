@@ -93,8 +93,23 @@ def find_container(root, kind, identifier):
 def activation(root):
     c = find_container(root, 'Data/System', 'com.apple.mobileactivationd')
     if c is None:
-        print('warning: no mobileactivationd system container in the image; skipped data ark')
-        return
+        uid = 'D90C94C4-F94E-4FCF-8A28-A93BE3846D8E'
+        c = os.path.join(root, 'private/var/containers/Data/System', uid)
+        os.makedirs(c, exist_ok=True)
+        os.chown(c, MOBILE, MOBILE)
+        os.chmod(c, 0o755)
+        save(os.path.join(c, '.com.apple.mobile_container_manager.metadata.plist'), {
+            'MCMMetadataContentClass': 12,
+            'MCMMetadataIdentifier': 'com.apple.mobileactivationd',
+            'MCMMetadataUUID': uid,
+            'MCMMetadataVersion': 2,
+        }, 0, 0, 0o644)
+        for sub in ('Documents', 'Library', 'Library/Caches', 'Library/Preferences', 'tmp'):
+            p = os.path.join(c, sub)
+            os.makedirs(p, exist_ok=True)
+            os.chown(p, MOBILE, MOBILE)
+            os.chmod(p, 0o755)
+        print('created mobileactivationd container', c)
     d = os.path.join(c, 'Library/internal')
     os.makedirs(d, exist_ok=True)
     os.chown(d, MOBILE, MOBILE)
@@ -105,6 +120,20 @@ def activation(root):
         '-DataMigrationCompleted': True, '-PreSydroDataMigrationCompleted': True,
     }, MOBILE, MOBILE, 0o600)
     print('data ark', d)
+
+
+def byhost_migration(root):
+    bh = os.path.join(root, 'private/var/mobile/Library/Preferences/ByHost')
+    os.makedirs(bh, exist_ok=True)
+    os.chown(bh, MOBILE, MOBILE)
+    os.chmod(bh, 0o755)
+    vals = {
+        'LastSystemVersion': BUILD,
+        'DMUserDataDisposition': {'SyntheticDidUpgrade': False, 'buildVersion': BUILD},
+    }
+    for u in ('A9683613-3704-53F2-95D0-98A8FB574E78', 'a9683613-3704-53f2-95d0-98a8fb574e78'):
+        save(os.path.join(bh, f'com.apple.migration.{u}.plist'), vals, MOBILE, MOBILE, 0o600)
+    print('byhost migration plists written')
 
 
 def audio(root):
@@ -129,6 +158,7 @@ def main():
     launchd(root)
     containers(root)
     activation(root)
+    byhost_migration(root)
     audio(root)
     merge_pref(root, 'com.apple.migration', {
         'LastSystemVersion': BUILD,
