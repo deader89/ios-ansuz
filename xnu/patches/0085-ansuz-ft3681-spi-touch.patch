@@ -34,7 +34,7 @@ Subject: [PATCH] Add MT6878 SPMI (MT6369 VTP power), FT3681 SPI touch, GPIO butt
  
 --- /dev/null
 +++ b/bsd/dev/ansuz_touch.c
-@@ -0,0 +1,369 @@
+@@ -0,0 +1,400 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   - MT6878 PMIF-SPMI (0x1cc04000) to power on MT6369 VTP LDO (FT3681 VDD)
@@ -148,12 +148,22 @@ Subject: [PATCH] Add MT6878 SPMI (MT6369 VTP power), FT3681 SPI touch, GPIO butt
 +
 +/* ---- MT6878 PMIF-SPMI (1-byte EXT_REG_READL / EXT_REG_WRITEL) ---- */
 +
++#define GET_SWINF(x)     (((x) >> 1) & 0x7u)
++#define SWINF_IDLE       0u
++#define SWINF_WFVLDCLR   6u
++
 +static int
 +spmi_wait_idle(void)
 +{
-+	for (int i = 0; i < 10000; i++) {
++	for (int i = 0; i < 20000; i++) {
 +		uint32_t sta = g_pmif[PMIF_SWINF_STA / 4u];
-+		if (((sta >> 1) & 0x7u) == 0u) {
++		uint32_t fsm = GET_SWINF(sta);
++		if (fsm == SWINF_WFVLDCLR) {
++			g_pmif[PMIF_SWINF_VLD_CLR / 4u] = 1u;
++			__asm__ volatile("dsb sy" ::: "memory");
++			continue;
++		}
++		if (fsm == SWINF_IDLE) {
 +			return 0;
 +		}
 +	}
@@ -170,9 +180,9 @@ Subject: [PATCH] Add MT6878 SPMI (MT6369 VTP power), FT3681 SPI touch, GPIO butt
 +	uint32_t acc = (3u << 30) | (0u << 29) | (0u << 24) | ((sid & 0xFu) << 20) | (addr & 0xFFFFu);
 +	g_pmif[PMIF_SWINF_ACC / 4u] = acc;
 +	__asm__ volatile("dsb sy" ::: "memory");
-+	for (int i = 0; i < 10000; i++) {
++	for (int i = 0; i < 20000; i++) {
 +		uint32_t sta = g_pmif[PMIF_SWINF_STA / 4u];
-+		if (sta & (1u << 15)) { /* SWINF_VLD */
++		if (GET_SWINF(sta) == SWINF_WFVLDCLR) {
 +			*out = (uint8_t)(g_pmif[PMIF_SWINF_RDATA / 4u] & 0xFFu);
 +			g_pmif[PMIF_SWINF_VLD_CLR / 4u] = 1u;
 +			__asm__ volatile("dsb sy" ::: "memory");
@@ -269,7 +279,9 @@ Subject: [PATCH] Add MT6878 SPMI (MT6369 VTP power), FT3681 SPI touch, GPIO butt
 +	bool was_down[TOUCH_MAX] = { 0 };
 +	int last_x[TOUCH_MAX] = { 0 }, last_y[TOUCH_MAX] = { 0 };
 +	int logged = 0;
-+	int prev_volup = 0, prev_func = 0;
++	int prev_volup = 0, prev_func = 0, prev_pwr = 0, prev_voldown = 0;
++	uint8_t kreg0 = 0xFFu;
++	int spmi_ok = 0;
 +
 +	g_gpio = (volatile uint32_t *)ml_io_map(MTK_GPIO_PA, MTK_GPIO_SIZE);
 +	if (g_gpio == NULL) {
@@ -288,9 +300,11 @@ Subject: [PATCH] Add MT6878 SPMI (MT6369 VTP power), FT3681 SPI touch, GPIO butt
 +		int r2 = spmi_read8(MT6369_SID, 0x0008u, &pmic69_id);
 +		int r3 = spmi_read8(MT6369_SID, MT6369_VTP_EN, &vtp_en);
 +		int r4 = spmi_read8(MT6369_SID, MT6369_VTP_VSEL, &vtp_vsel);
-+		printf("ANSUZ SPMI: sta=%08x mt6363=%02x(%d) mt6369=%02x(%d) vtp_en=%02x(%d) vsel=%02x(%d)\n",
-+		    g_pmif[PMIF_SWINF_STA / 4u], pmic63_id, r1, pmic69_id, r2, vtp_en, r3, vtp_vsel, r4);
++		(void)spmi_read8(MT6363_SID, 0x001Eu, &kreg0);
++		printf("ANSUZ SPMI: sta=%08x mt6363=%02x(%d) mt6369=%02x(%d) vtp_en=%02x(%d) vsel=%02x(%d) kreg=%02x\n",
++		    g_pmif[PMIF_SWINF_STA / 4u], pmic63_id, r1, pmic69_id, r2, vtp_en, r3, vtp_vsel, r4, kreg0);
 +		if (r3 == 0) {
++			spmi_ok = 1;
 +			if (vtp_vsel == 0) {
 +				(void)spmi_write8(MT6369_SID, MT6369_VTP_VSEL, 0x0Bu); /* 3.0V */
 +			}
@@ -334,6 +348,23 @@ Subject: [PATCH] Add MT6878 SPMI (MT6369 VTP power), FT3681 SPI touch, GPIO butt
 +			prev_func = func;
 +			sweet_hid_key(3, func);
 +			printf("ANSUZ KEY: home(func)=%d\n", func);
++		}
++		if (spmi_ok) {
++			uint8_t kr = kreg0;
++			if (spmi_read8(MT6363_SID, 0x001Eu, &kr) == 0) {
++				int pwr = ((kr & (1u << 1)) == 0);
++				int vdn = ((kr & (1u << 3)) == 0);
++				if (pwr != prev_pwr) {
++					prev_pwr = pwr;
++					sweet_hid_key(0, pwr);
++					printf("ANSUZ KEY: power=%d (kreg=%02x)\n", pwr, kr);
++				}
++				if (vdn != prev_voldown) {
++					prev_voldown = vdn;
++					sweet_hid_key(2, vdn);
++					printf("ANSUZ KEY: voldown=%d (kreg=%02x)\n", vdn, kr);
++				}
++			}
 +		}
 +
 +		bool any_down = false;
