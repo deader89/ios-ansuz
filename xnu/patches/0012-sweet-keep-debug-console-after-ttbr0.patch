@@ -101,7 +101,7 @@ diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
  #include <kern/misc_protos.h>
  
 -#define EARLY_FB ((volatile uint32_t *)(uintptr_t)0xfe20f000)
-+static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)0x9c000000;
++static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)0xfe20f000;
 +#define EARLY_FB early_fb
  #define EARLY_WIDTH 1080u
  #define EARLY_HEIGHT 2400u

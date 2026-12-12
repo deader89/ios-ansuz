@@ -17,9 +17,9 @@ PHYS_BASE = 0x80000000
 MEM_SIZE = 0x70000000
 PANIC_LOG_SIZE = 0x100000
 
-# --highmem (phone): clean 4 GiB window in the upper DDR bank above 4 GiB
-# (all MTK reserved carve-outs and framebuffer 0xfe20f000 live below 4 GiB).
-HIGH_PHYS_BASE = 0x100000000
+# --highmem (phone): clean 4 GiB window 0x2_0000_0000..0x3_0000_0000 in upper DDR
+# (zero reserved-memory carve-outs; avoids modem 0xd0000000 and dramc-rk0 0x1bffff000).
+HIGH_PHYS_BASE = 0x200000000
 HIGH_MEM_SIZE = 0x100000000
 
 # /arm-io children are relative to SOC_BASE (must be non-zero).
