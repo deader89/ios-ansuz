@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include "console.h"
 #include "fdt.h"
+#include "loader.h"
 #include "mmu.h"
 
 /* MediaTek MT6878 hardware map (from mt6878.dtb) */
@@ -329,12 +330,19 @@ void shim_main(uint64_t dtb, uint64_t boot_el)
 		con_hex("RAM0_SZ", ram_size);
 	}
 
+	if (has_fb) {
+		con_fb = (volatile uint32_t *)(uintptr_t)vfb.fb_base;
+	}
+
+	stage = "loader";
+	const char *lerr = loader_boot((uintptr_t)dtb, has_fb ? vfb.fb_base : 0);
+	con_str("LOADER", lerr ? lerr : "unknown");
+
 	stage = "psci";
 	con_hex2("PSCI", "ver=", (uint32_t)smc(PSCI_VERSION, 0, 0, 0),
 		 "smccc=", (uint32_t)smc(SMCCC_VERSION, 0, 0, 0));
 
 	if (has_fb) {
-		con_fb = (volatile uint32_t *)(uintptr_t)vfb.fb_base;
 		con_clear(RED);
 	}
 
