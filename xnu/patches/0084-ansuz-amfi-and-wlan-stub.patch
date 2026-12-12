@@ -18,7 +18,7 @@ ExtensionFoundation / lsd.
  iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
 --- a/iokit/KernelConfigTables.cpp
 +++ b/iokit/KernelConfigTables.cpp
-@@ -80,6 +80,17 @@
+@@ -80,8 +80,19 @@
      "   {"
      "     'IOClass'         = SweetBattery;"
      "     'IOProviderClass' = IOResources;"
@@ -40,7 +40,7 @@ ExtensionFoundation / lsd.
      "     'IOClass'         = IOPanicPlatform;"
 --- /dev/null
 +++ b/iokit/Kernel/arm/AnsuzStubs.cpp
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,114 @@
 +/*
 + * Built-in AppleMobileFileIntegrity and IONetworkController (AnsuzWLAN) stubs.
 + * Adapted from Open Mapple (MappleAMFI.cpp / MT6631WLAN.cpp) for SWEET/Ansuz.
