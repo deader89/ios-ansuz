@@ -1,10 +1,10 @@
 From: ios-ansuz
-Subject: [PATCH] Add MT6878 FocalTech FT3681 SPI bit-bang touchscreen driver
+Subject: [PATCH] Add MT6878 SPMI (MT6369 VTP power), FT3681 SPI touch, GPIO buttons, and FB clear
 
-Drives the Volla Phone Plinius Plus (ansuz / MT6878) FocalTech FT3681
-touchscreen over SPI3 GPIOs (CLK=68, CS=69, MOSI=70, MISO=71, RST=6, IRQ=7)
-via the MT6878 GPIO controller (0x10005000) using FocalTech SPI_V2 framing
-and feeds touch events into SweetHIDTouch via sweet_hid_touch().
+- Powers on MT6369 VTP LDO (SPMI 0x1cc04000, slave 5, reg 0x1c15/0x1da5) for FT3681 VDD
+- Drives FocalTech FT3681 over SPI3 GPIOs (CLK=68, CS=69, MOSI=70, MISO=71, RST=6, IRQ=7)
+- Polls Volla Plinius Plus GPIO hardware keys: GPIO 54 (VolUp) & GPIO 55 (Function -> Home)
+- Probes MT6878 MTU3 USB controller (0x11201000 / 0x11203e00) for next step
 
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
@@ -34,11 +34,12 @@ and feeds touch events into SweetHIDTouch via sweet_hid_touch().
  
 --- /dev/null
 +++ b/bsd/dev/ansuz_touch.c
-@@ -0,0 +1,258 @@
+@@ -0,0 +1,369 @@
 +/*
-+ * Volla Phone Plinius Plus (ansuz / MT6878) FocalTech FT3681 SPI_V2 touch driver.
-+ * Uses MT6878 GPIO controller (0x10005000) to bit-bang SPI3 (CLK=68, CS=69,
-+ * MOSI=70, MISO=71) with RST=6 and IRQ=7, feeding sweet_hid_touch().
++ * Volla Phone Plinius Plus (ansuz / MT6878):
++ *   - MT6878 PMIF-SPMI (0x1cc04000) to power on MT6369 VTP LDO (FT3681 VDD)
++ *   - FocalTech FT3681 SPI_V2 touch driver (GPIO 68-71, RST=6, IRQ=7)
++ *   - GPIO hardware keys: GPIO 54 (Volume Up) and GPIO 55 (Function -> Home)
 + */
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +#include <sys/param.h>
@@ -53,13 +54,30 @@ and feeds touch events into SweetHIDTouch via sweet_hid_touch().
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 +extern kern_return_t thread_terminate(thread_t);
 +extern void sweet_hid_touch(int finger, int down, int x, int y);
++extern void sweet_hid_key(int key, int down);
 +void ansuz_touch_init(void);
 +
 +#define MTK_GPIO_PA      0x10005000ULL
 +#define MTK_GPIO_SIZE    0x1000u
 +
++#define MTK_PMIF_PA      0x1cc04000ULL
++#define MTK_PMIF_SIZE    0x1000u
++/* AP SWINF channel 2 (0x880..0x8a8) */
++#define PMIF_SWINF_ACC     0x880u
++#define PMIF_SWINF_WDATA   0x884u
++#define PMIF_SWINF_RDATA   0x894u
++#define PMIF_SWINF_VLD_CLR 0x8a4u
++#define PMIF_SWINF_STA     0x8a8u
++
++#define MT6369_SID       5u
++#define MT6369_VTP_EN    0x1c15u
++#define MT6369_VTP_VSEL  0x1da5u
++#define MT6363_SID       4u
++
 +#define PIN_RST          6u
 +#define PIN_IRQ          7u
++#define PIN_VOLUP        54u  /* active low */
++#define PIN_FUNC         55u  /* active low -> iOS Home button */
 +#define PIN_CLK          68u
 +#define PIN_CS           69u
 +#define PIN_MOSI         70u
@@ -70,6 +88,7 @@ and feeds touch events into SweetHIDTouch via sweet_hid_touch().
 +#define FTS_TOUCH_LEN    64u
 +
 +static volatile uint32_t *g_gpio;
++static volatile uint32_t *g_pmif;
 +static bool g_started;
 +
 +static inline void
@@ -90,7 +109,7 @@ and feeds touch events into SweetHIDTouch via sweet_hid_touch().
 +{
 +	uint32_t bank = pin / 8u;
 +	uint32_t shift = (pin % 8u) * 4u;
-+	gpio_wr(0x300u + bank * 0x10u + 8u, 0xFu << shift); /* MODE_CLR */
++	gpio_wr(0x300u + bank * 0x10u + 8u, 0xFu << shift);
 +}
 +
 +static void
@@ -125,6 +144,57 @@ and feeds touch events into SweetHIDTouch via sweet_hid_touch().
 +	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
 +	assert_wait_deadline((event_t)&g_started, THREAD_UNINT, deadline);
 +	thread_block(THREAD_CONTINUE_NULL);
++}
++
++/* ---- MT6878 PMIF-SPMI (1-byte EXT_REG_READL / EXT_REG_WRITEL) ---- */
++
++static int
++spmi_wait_idle(void)
++{
++	for (int i = 0; i < 10000; i++) {
++		uint32_t sta = g_pmif[PMIF_SWINF_STA / 4u];
++		if (((sta >> 1) & 0x7u) == 0u) {
++			return 0;
++		}
++	}
++	return ETIMEDOUT;
++}
++
++static int
++spmi_read8(uint32_t sid, uint32_t addr, uint8_t *out)
++{
++	if (g_pmif == NULL || spmi_wait_idle() != 0) {
++		return EIO;
++	}
++	/* opc=3 (EXT_REG_READL), write=0, bc=0 (1 byte) */
++	uint32_t acc = (3u << 30) | (0u << 29) | (0u << 24) | ((sid & 0xFu) << 20) | (addr & 0xFFFFu);
++	g_pmif[PMIF_SWINF_ACC / 4u] = acc;
++	__asm__ volatile("dsb sy" ::: "memory");
++	for (int i = 0; i < 10000; i++) {
++		uint32_t sta = g_pmif[PMIF_SWINF_STA / 4u];
++		if (sta & (1u << 15)) { /* SWINF_VLD */
++			*out = (uint8_t)(g_pmif[PMIF_SWINF_RDATA / 4u] & 0xFFu);
++			g_pmif[PMIF_SWINF_VLD_CLR / 4u] = 1u;
++			__asm__ volatile("dsb sy" ::: "memory");
++			return 0;
++		}
++	}
++	return ETIMEDOUT;
++}
++
++static int
++spmi_write8(uint32_t sid, uint32_t addr, uint8_t val)
++{
++	if (g_pmif == NULL || spmi_wait_idle() != 0) {
++		return EIO;
++	}
++	g_pmif[PMIF_SWINF_WDATA / 4u] = (uint32_t)val;
++	__asm__ volatile("dsb sy" ::: "memory");
++	/* opc=3 (EXT_REG_WRITEL), write=1, bc=0 (1 byte) */
++	uint32_t acc = (3u << 30) | (1u << 29) | (0u << 24) | ((sid & 0xFu) << 20) | (addr & 0xFFFFu);
++	g_pmif[PMIF_SWINF_ACC / 4u] = acc;
++	__asm__ volatile("dsb sy" ::: "memory");
++	return spmi_wait_idle();
 +}
 +
 +static inline void
@@ -167,20 +237,20 @@ and feeds touch events into SweetHIDTouch via sweet_hid_touch().
 +{
 +	uint8_t tx[FTS_SPI_HDR_LEN + FTS_TOUCH_LEN + 2u];
 +	uint8_t rx[FTS_SPI_HDR_LEN + FTS_TOUCH_LEN + 2u];
-+	uint32_t total = FTS_SPI_HDR_LEN + len + 2u;
++	uint32_t tot = FTS_SPI_HDR_LEN + len + 2u;
 +	if (len > FTS_TOUCH_LEN) {
 +		return EINVAL;
 +	}
 +	tx[0] = reg;
-+	tx[1] = 0xA0u; /* FocalTech SPI_V2 Read + CRC */
++	tx[1] = 0xA0u;
 +	tx[2] = (uint8_t)((len >> 8) & 0xFFu);
 +	tx[3] = (uint8_t)(len & 0xFFu);
-+	for (uint32_t i = 4u; i < total; i++) {
++	for (uint32_t i = 4u; i < tot; i++) {
 +		tx[i] = 0xFFu;
 +	}
-+	spi_xfer(tx, rx, total);
++	spi_xfer(tx, rx, tot);
 +	if (raw_hdr) {
-+		for (uint32_t i = 0; i < 12u && i < total; i++) {
++		for (uint32_t i = 0; i < 12u && i < tot; i++) {
 +			raw_hdr[i] = rx[i];
 +		}
 +	}
@@ -195,14 +265,40 @@ and feeds touch events into SweetHIDTouch via sweet_hid_touch().
 +{
 +	uint8_t id_h = 0, id_l = 0, raw[12];
 +	uint8_t tbuf[FTS_TOUCH_LEN];
++	uint8_t vtp_en = 0, vtp_vsel = 0, pmic63_id = 0, pmic69_id = 0;
 +	bool was_down[TOUCH_MAX] = { 0 };
 +	int last_x[TOUCH_MAX] = { 0 }, last_y[TOUCH_MAX] = { 0 };
 +	int logged = 0;
++	int prev_volup = 0, prev_func = 0;
 +
 +	g_gpio = (volatile uint32_t *)ml_io_map(MTK_GPIO_PA, MTK_GPIO_SIZE);
 +	if (g_gpio == NULL) {
 +		printf("ANSUZ TOUCH: ml_io_map GPIO failed\n");
 +		goto out;
++	}
++
++	/* Configure GPIO hardware buttons (active low) */
++	gpio_set_mode0(PIN_VOLUP); gpio_set_dir(PIN_VOLUP, false);
++	gpio_set_mode0(PIN_FUNC);  gpio_set_dir(PIN_FUNC, false);
++
++	/* Power on MT6369 VTP LDO (3.0V) via MT6878 PMIF-SPMI */
++	g_pmif = (volatile uint32_t *)ml_io_map(MTK_PMIF_PA, MTK_PMIF_SIZE);
++	if (g_pmif != NULL) {
++		int r1 = spmi_read8(MT6363_SID, 0x0008u, &pmic63_id);
++		int r2 = spmi_read8(MT6369_SID, 0x0008u, &pmic69_id);
++		int r3 = spmi_read8(MT6369_SID, MT6369_VTP_EN, &vtp_en);
++		int r4 = spmi_read8(MT6369_SID, MT6369_VTP_VSEL, &vtp_vsel);
++		printf("ANSUZ SPMI: sta=%08x mt6363=%02x(%d) mt6369=%02x(%d) vtp_en=%02x(%d) vsel=%02x(%d)\n",
++		    g_pmif[PMIF_SWINF_STA / 4u], pmic63_id, r1, pmic69_id, r2, vtp_en, r3, vtp_vsel, r4);
++		if (r3 == 0) {
++			if (vtp_vsel == 0) {
++				(void)spmi_write8(MT6369_SID, MT6369_VTP_VSEL, 0x0Bu); /* 3.0V */
++			}
++			(void)spmi_write8(MT6369_SID, MT6369_VTP_EN, (uint8_t)(vtp_en | 0x01u));
++			ansuz_msleep(20);
++			(void)spmi_read8(MT6369_SID, MT6369_VTP_EN, &vtp_en);
++			printf("ANSUZ SPMI: vtp_en after=%02x\n", vtp_en);
++		}
 +	}
 +
 +	/* Configure SPI3 + RST + IRQ pins as GPIO mode 0 */
@@ -227,13 +323,27 @@ and feeds touch events into SweetHIDTouch via sweet_hid_touch().
 +	    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8], raw[9]);
 +
 +	for (;;) {
++		int volup = (gpio_get(PIN_VOLUP) == 0);
++		int func = (gpio_get(PIN_FUNC) == 0);
++		if (volup != prev_volup) {
++			prev_volup = volup;
++			sweet_hid_key(1, volup);
++			printf("ANSUZ KEY: volup=%d\n", volup);
++		}
++		if (func != prev_func) {
++			prev_func = func;
++			sweet_hid_key(3, func);
++			printf("ANSUZ KEY: home(func)=%d\n", func);
++		}
++
 +		bool any_down = false;
 +		for (uint32_t i = 0; i < TOUCH_MAX; i++) {
 +			if (was_down[i]) { any_down = true; break; }
 +		}
 +		if (gpio_get(PIN_IRQ) == 0 || any_down) {
++			uint8_t pnum;
 +			fts_spi_read(0x01u, tbuf, FTS_TOUCH_LEN, NULL);
-+			uint8_t pnum = tbuf[1];
++			pnum = tbuf[1];
 +			if (pnum <= TOUCH_MAX) {
 +				bool cur_down[TOUCH_MAX] = { 0 };
 +				for (uint32_t i = 0; i < TOUCH_MAX; i++) {
@@ -245,7 +355,7 @@ and feeds touch events into SweetHIDTouch via sweet_hid_touch().
 +					if (fid >= TOUCH_MAX || (x == 0 && y == 0 && ev == 3u)) {
 +						continue;
 +					}
-+					if (ev == 0u || ev == 2u) { /* DOWN or CONTACT */
++					if (ev == 0u || ev == 2u) {
 +						cur_down[fid] = true;
 +						last_x[fid] = x;
 +						last_y[fid] = y;
@@ -276,6 +386,7 @@ and feeds touch events into SweetHIDTouch via sweet_hid_touch().
 +{
 +	int enabled = 1;
 +	thread_t thread;
++	kern_return_t kr;
 +	if (g_started) {
 +		return;
 +	}
@@ -285,7 +396,7 @@ and feeds touch events into SweetHIDTouch via sweet_hid_touch().
 +		printf("ANSUZ TOUCH: disabled\n");
 +		return;
 +	}
-+	kern_return_t kr = kernel_thread_start(ansuz_touch_thread, NULL, &thread);
++	kr = kernel_thread_start(ansuz_touch_thread, NULL, &thread);
 +	if (kr == KERN_SUCCESS) {
 +		thread_deallocate(thread);
 +	} else {
