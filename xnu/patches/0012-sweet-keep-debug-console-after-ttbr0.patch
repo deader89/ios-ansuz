@@ -105,7 +105,8 @@ diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
 +#define EARLY_FB early_fb
  #define EARLY_WIDTH 1080u
  #define EARLY_HEIGHT 2400u
- #define EARLY_STRIDE (4320u / 4)
+-#define EARLY_STRIDE (4320u / 4)
++#define EARLY_STRIDE (4352u / 4)
 @@ -87,18 +89,21 @@
  void
  sweet_early_mark(unsigned int stage, const char *label)

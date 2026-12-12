@@ -2,7 +2,7 @@ diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
 index 997a4ab..db26bbe 100644
 --- a/pexpert/arm/pe_serial.c
 +++ b/pexpert/arm/pe_serial.c
-@@ -697,6 +697,185 @@ register_serial_functions(struct pe_serial_functions *fns)
+@@ -697,6 +697,206 @@ register_serial_functions(struct pe_serial_functions *fns)
  	gPESF = fns;
  }
  
@@ -37,6 +37,24 @@ index 997a4ab..db26bbe 100644
 +#define RAMOOPS_CON_MAX  0x3ffe0u
 +#define RAMOOPS_CON_SIG  0x43474244u
 +static volatile struct ramoops_con_hdr *fbcon_ramoops;
++static volatile uint32_t *fbcon_dsi;
++static volatile uint32_t *fbcon_mutex;
++
++static void
++fbcon_mtk_dsi_flush(void)
++{
++	if (fbcon_dsi == NULL || fbcon_mutex == NULL) {
++		return;
++	}
++	__builtin_arm_dsb(0xf);
++	fbcon_dsi[0] = 0;
++	__builtin_arm_dsb(0xf);
++	fbcon_dsi[0] = 1;
++	__builtin_arm_dsb(0xf);
++	fbcon_mutex[0x20 / 4] = 1;
++	__builtin_arm_dsb(0xf);
++}
++
 +
 +static void
 +fbcon_ramoops_putc(uint8_t c)
@@ -77,6 +95,7 @@ index 997a4ab..db26bbe 100644
 +	fbcon_row = (fbcon_row + 1) % fbcon_rows;
 +	fbcon_clear_row(fbcon_row);
 +	fbcon_clear_row((fbcon_row + 1) % fbcon_rows);
++	fbcon_mtk_dsi_flush();
 +}
 +
 +static void
@@ -175,6 +194,8 @@ index 997a4ab..db26bbe 100644
 +	}
 +	fbcon_base = (volatile uint32_t *)ml_io_map_wcomb(reg[0], reg[1]);
 +	fbcon_ramoops = (volatile struct ramoops_con_hdr *)ml_io_map_wcomb(RAMOOPS_CON_PHYS, RAMOOPS_CON_SIZE);
++	fbcon_dsi = (volatile uint32_t *)ml_io_map(0x1401a000ULL, 0x1000);
++	fbcon_mutex = (volatile uint32_t *)ml_io_map(0x14001000ULL, 0x1000);
 +	if (fbcon_ramoops != NULL && fbcon_ramoops->sig != RAMOOPS_CON_SIG) {
 +		fbcon_ramoops->sig = RAMOOPS_CON_SIG;
 +		fbcon_ramoops->start = 0;

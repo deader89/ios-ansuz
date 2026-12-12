@@ -3,7 +3,7 @@
 
 #define FB_W		1080
 #define FB_H		2400
-#define FB_STRIDE	(FB_W * 4)	/* 32bpp BGRA_8888 / XRGB */
+#define FB_STRIDE	(1088 * 4)	/* 32bpp BGRA_8888, MTK OVL 32-px aligned */
 
 #define RED	0xffff0000U
 #define BLUE	0xff0000a0U
