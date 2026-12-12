@@ -1,0 +1,153 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 6b926fe..7e8b10a 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -589,7 +589,7 @@ sweet_ufs_init(void)
+ 	DTEntry node;
+ 	uintptr_t const *reg = NULL;
+ 	unsigned int size = 0;
+-	char want[64] = "userdata";
++	char want[64] = "ios_root";
+ 	int error;
+ 
+ 	if (SecureDTLookupEntry(NULL, "/sweet-ufs", &node) != kSuccess ||
+@@ -618,7 +618,9 @@ sweet_ufs_init(void)
+ 		return ENOMEM;
+ 	}
+ 	su.dma_pa = ptoa_64(pn);
+-	su.lun = 0;
++	uint32_t lun = 2;                       /* MT6878 /dev/block/sdc is LUN 2 */
++	PE_parse_boot_argn("ufslun", &lun, sizeof(lun));
++	su.lun = (uint8_t)lun;
+ 	su.secsize = DEV_BSIZE;
+ 
+ 	lck_mtx_lock(&sweet_ufs_lock);
+@@ -656,10 +658,14 @@ sweet_ufs_init(void)
+ 	    su.writable ? "read-write" : "read-only", su.dma_pa);
+ 	sweet_log_start();
+ 	sweet_sample_start();
+-	/* Input drivers (HID services in iokit/Kernel/arm/hid/SweetHID.cpp). */
+-	sweet_keys_init();
+-	sweet_touch_init();
+-	sweet_usb_probe();
++	/* Qualcomm SM7150 MMIO drivers: skip on MediaTek MT6878 unless qcom_hw=1. */
++	uint32_t qcom_hw = 0;
++	PE_parse_boot_argn("qcom_hw", &qcom_hw, sizeof(qcom_hw));
++	if (qcom_hw) {
++		sweet_keys_init();
++		sweet_touch_init();
++		sweet_usb_probe();
++	}
+ 	return 0;
+ }
+ 
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index a62416c..4f0885e 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -51,6 +51,13 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ #include <kern/clock.h>
+ #include <sys/proc.h>
+ 
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++#define MT6878_DSI0_PHYS                0x1401a000ULL
++#define MT6878_DISP_MUTEX0_PHYS         0x14001000ULL
++#define MT6878_DSI_START_OFF            0x00u
++#define MT6878_MUTEX0_EN_OFF            0x20u
++
+ enum {
+ 	kSweetFBGetLayerDefaultSurface  = 3,
+ 	kSweetFBSwapBegin               = 4,
+@@ -116,12 +123,16 @@ public:
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
++	vm_offset_t   fDsiRegs;       /* MT6878 DSI0 MMIO */
++	vm_offset_t   fMutexRegs;     /* MT6878 DISP_MUTEX0 MMIO */
++	bool          fMtkDsiFlush;   /* Command-mode panel flush */
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void addClient(IOMobileFramebufferUserClient *client);
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+ 	void swap(const uint8_t *rec);
+ 	void present(const uint8_t *rec);
++	void flushMtkDsi();
+ };
+ 
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+@@ -195,17 +206,39 @@ AppleCLCD::start(IOService *provider)
+ 	uint32_t hz = 10;
+ 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+ 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
++	uint32_t dsi_flush = 1;
++	PE_parse_boot_argn("mtkdsi_flush", &dsi_flush, sizeof(dsi_flush));
++	fMtkDsiFlush = (dsi_flush != 0);
++	if (fMtkDsiFlush) {
++		fDsiRegs = ml_io_map(MT6878_DSI0_PHYS, 0x1000);
++		fMutexRegs = ml_io_map(MT6878_DISP_MUTEX0_PHYS, 0x1000);
++	}
+ 	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+ 	registerService();
+-	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+-	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
++	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u, mtkdsi=%d\n",
++	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH, fMtkDsiFlush ? 1 : 0);
+ 	return true;
+ }
+ 
++void
++AppleCLCD::flushMtkDsi()
++{
++	if (!fMtkDsiFlush || !fDsiRegs || !fMutexRegs) {
++		return;
++	}
++	__builtin_arm_dsb(0xf);
++	*(volatile uint32_t *)(fDsiRegs + MT6878_DSI_START_OFF) = 0;
++	__builtin_arm_dsb(0xf);
++	*(volatile uint32_t *)(fDsiRegs + MT6878_DSI_START_OFF) = 1;
++	__builtin_arm_dsb(0xf);
++	*(volatile uint32_t *)(fMutexRegs + MT6878_MUTEX0_EN_OFF) = 1;
++	__builtin_arm_dsb(0xf);
++}
++
+ void
+ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+@@ -238,11 +271,14 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 					row[x] = step < 6 ? (row[x] >> 1) & 0x7f7f7f7f : 0;
+ 				}
+ 			}
++			fb->flushMtkDsi();
+ 		}
+ 		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 		return;
+ 	}
+-	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
++	bool tick = (count % fb->fFlushTicks) == 0;
++	bool flush = fb->fDirty && tick;
++	bool console_tick = !fb->fConsolePaused && tick;
+ 	uint8_t *rec = NULL;
+ 	if (flush) {
+ 		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
+@@ -255,6 +291,8 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	if (rec != NULL) {
+ 		fb->present(rec);
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
++	} else if (console_tick) {
++		fb->flushMtkDsi();
+ 	}
+ 	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+ }
+@@ -399,6 +437,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 		s->release();
+ 	}
++	flushMtkDsi();
+ }
+ 
+ bool
