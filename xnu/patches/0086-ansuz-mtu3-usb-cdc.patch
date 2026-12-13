@@ -20,40 +20,7 @@ Subject: [PATCH] Add MT6878 MTU3 USB 2.0 CDC-ACM debug console + clear Orange St
  bsd/dev/unix_startup.c			standard
 --- a/bsd/dev/sweet_ufs.c
 +++ b/bsd/dev/sweet_ufs.c
-@@ -695,6 +695,32 @@
- 	for (int i = 0; i < size; i++) {
- 		sweet_log_ring[(at + (uint64_t)i) % SWEET_LOG_SIZE] = c[i];
- 	}
-+}
-+
-+uint64_t sweet_log_position(void);
-+uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
-+
-+uint64_t
-+sweet_log_position(void)
-+{
-+	return os_atomic_load(&sweet_log_total, relaxed);
-+}
-+
-+uint32_t
-+sweet_log_copy(uint64_t *pos, char *out, uint32_t max)
-+{
-+	uint64_t total = os_atomic_load(&sweet_log_total, relaxed);
-+	uint64_t p = *pos;
-+	if (total > SWEET_LOG_SIZE && p < total - SWEET_LOG_SIZE) {
-+		p = total - SWEET_LOG_SIZE;
-+	}
-+	uint32_t n = 0;
-+	while (p < total && n < max) {
-+		out[n++] = sweet_log_ring[p % SWEET_LOG_SIZE];
-+		p++;
-+	}
-+	*pos = p;
-+	return n;
- }
- 
- struct sweet_log_header {
-@@ -815,6 +841,8 @@
+@@ -667,6 +667,8 @@
  	} else {
  		extern void ansuz_touch_init(void);
  		ansuz_touch_init();
