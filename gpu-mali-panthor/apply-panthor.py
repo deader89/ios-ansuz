@@ -38,6 +38,24 @@ patch_file(
     "void *vgpu_mmap(int fd, uint64_t token, size_t size)",
 )
 
+# 2b. vgpu/vgpu_iokit.c: log bundle load and iokit_open directly to /dev/console (SWEETLOG)
+patch_file(
+    "vgpu/vgpu_iokit.c",
+    "static int iokit_open(void **out)\n{",
+    "#include <fcntl.h>\n#include <stdio.h>\n#include <string.h>\n#include <unistd.h>\n"
+    "static void ansuz_con_log(const char *msg) {\n"
+    "    int fd = open(\"/dev/console\", O_WRONLY | O_NOCTTY);\n"
+    "    if (fd >= 0) { (void)write(fd, msg, strlen(msg)); close(fd); }\n"
+    "}\n"
+    "__attribute__((constructor)) static void ansuz_bundle_ctor(void) {\n"
+    "    char b[128];\n"
+    "    snprintf(b, sizeof b, \"VMG[%s:%d]: MappleMTLDriver.bundle loaded!\\n\", getprogname(), (int)getpid());\n"
+    "    ansuz_con_log(b);\n"
+    "}\n\n"
+    "static int iokit_open(void **out)\n{\n"
+    "    ansuz_con_log(\"VMG: iokit_open(MappleGPUAccelerator)\\n\");",
+)
+
 # 3. libdrm-xnu/src/xf86drm_xnu.c: support Panthor CSF when kernel reports name=="panthor"
 patch_file(
     "libdrm-xnu/src/xf86drm_xnu.c",
