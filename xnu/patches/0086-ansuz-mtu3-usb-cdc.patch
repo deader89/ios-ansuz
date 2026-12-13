@@ -1,0 +1,811 @@
+From: ios-ansuz
+Subject: [PATCH] Add MT6878 MTU3 USB 2.0 CDC-ACM debug console + clear Orange State FB
+
+- Adds bsd/dev/ansuz_usb.c: polled MediaTek MTU3 (0x11201000 / IPPC 0x11203e00 /
+  XSPHY 0x11f40000) USB 2.0 High-Speed CDC-ACM serial gadget (VID 0525 PID A4A7)
+- Streams live SWEETLOG kernel/daemon console output over /dev/ttyACM0
+- Interactive debug shell over USB: help, info, log, tail, rd, wr, reboot
+- Exports sweet_log_copy() / sweet_log_position() from bsd/dev/sweet_ufs.c
+- Clears bootloader "Orange State" text from framebuffer in AppleCLCD::start()
+
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -112,6 +112,7 @@
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+ bsd/dev/ansuz_touch.c			standard
++bsd/dev/ansuz_usb.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -200,6 +200,32 @@
+ 	for (int i = 0; i < size; i++) {
+ 		sweet_log_ring[(at + (uint64_t)i) % SWEET_LOG_SIZE] = c[i];
+ 	}
++}
++
++uint64_t sweet_log_position(void);
++uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
++
++uint64_t
++sweet_log_position(void)
++{
++	return os_atomic_load(&sweet_log_total, relaxed);
++}
++
++uint32_t
++sweet_log_copy(uint64_t *pos, char *out, uint32_t max)
++{
++	uint64_t total = os_atomic_load(&sweet_log_total, relaxed);
++	uint64_t p = *pos;
++	if (total > SWEET_LOG_SIZE && p < total - SWEET_LOG_SIZE) {
++		p = total - SWEET_LOG_SIZE;
++	}
++	uint32_t n = 0;
++	while (p < total && n < max) {
++		out[n++] = sweet_log_ring[p % SWEET_LOG_SIZE];
++		p++;
++	}
++	*pos = p;
++	return n;
+ }
+ 
+ struct sweet_log_header {
+@@ -667,6 +693,8 @@
+ 	} else {
+ 		extern void ansuz_touch_init(void);
+ 		ansuz_touch_init();
++		extern void ansuz_usb_init(void);
++		ansuz_usb_init();
+ 	}
+ 	return 0;
+ }
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -211,6 +211,10 @@
+ 	if (fMtkDsiFlush) {
+ 		fDsiRegs = ml_io_map(MT6878_DSI0_PHYS, 0x1000);
+ 		fMutexRegs = ml_io_map(MT6878_DISP_MUTEX0_PHYS, 0x1000);
++		if (fPixels != 0) {
++			bzero((void *)fPixels, (size_t)fRowBytes * fHeight);
++			flushMtkDsi();
++		}
+ 	}
+ 	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 
+--- /dev/null
++++ b/bsd/dev/ansuz_usb.c
+@@ -0,0 +1,731 @@
++/*
++ * Volla Phone Plinius Plus (ansuz / MT6878):
++ *   Polled MediaTek MTU3 USB 2.0 High-Speed CDC-ACM Serial Debug Console
++ *
++ * Hardware (from live_fdt.dtb):
++ *   - MTU3 MAC:    0x11201000 (size 0x2e00)
++ *   - MTU3 IPPC:   0x11203e00 (size 0x100)
++ *   - XSPHY U2:    0x11f40000 (size 0x400)
++ *   - TOPRGU WDT:  0x1c00a000 (size 0x100)
++ *
++ * Host sees standard Linux CDC-ACM (/dev/ttyACM0, VID 0525 / PID A4A7).
++ * Streams live SWEETLOG console output and accepts interactive debug commands.
++ * Disable with boot-arg ansuz_usb=0.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern uint64_t sweet_log_position(void);
++extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
++
++void ansuz_usb_init(void);
++
++/* Physical addresses (MT6878) */
++#define MTU3_MAC_PA          0x11201000ULL
++#define MTU3_MAC_SIZE        0x3000u
++#define MTU3_IPPC_PA         0x11203e00ULL
++#define MTU3_IPPC_SIZE       0x100u
++#define XSPHY_PA             0x11f40000ULL
++#define XSPHY_SIZE           0x400u
++#define TOPRGU_PA            0x1c00a000ULL
++#define TOPRGU_SIZE          0x100u
++
++/* IPPC registers (0x11203e00) */
++#define U3D_SSUSB_IP_PW_CTRL0    0x000u
++#define U3D_SSUSB_IP_PW_CTRL2    0x008u
++#define U3D_SSUSB_IP_PW_STS1     0x010u
++#define U3D_SSUSB_IP_PW_STS2     0x014u
++#define U3D_SSUSB_U2_CTRL_0P     0x050u
++#define U3D_SSUSB_HW_ID          0x0A0u
++
++#define SSUSB_IP_SW_RST          (1u << 0)
++#define SSUSB_IP_DEV_PDN         (1u << 0)
++#define SSUSB_U2_PORT_DIS        (1u << 0)
++#define SSUSB_U2_PORT_PDN        (1u << 1)
++#define SSUSB_U2_PORT_HOST       (1u << 2)
++#define SSUSB_U2_PORT_OTG_SEL    (1u << 7)
++#define SSUSB_U2_PORT_VBUSVALID  (1u << 9)
++#define SSUSB_U2_PORT_FORCE_IDDIG (1u << 11)
++#define SSUSB_U2_PORT_RG_IDDIG   (1u << 12)
++
++/* XSPHY U2 registers (0x11f40000 + 0x300) */
++#define XSP_USBPHYACR0           0x300u
++#define XSP_USBPHYACR6           0x318u
++#define XSP_U2PHYDTM0            0x368u
++#define XSP_U2PHYDTM1            0x36Cu
++
++/* MTU3 MAC registers (0x11201000) */
++#define U3D_EPISR                0x0080u
++#define U3D_EP0CSR               0x0100u
++#define U3D_RXCOUNT0             0x0108u
++#define U3D_TX1CSR0              0x0110u
++#define U3D_TX1CSR1              0x0114u
++#define U3D_TX1CSR2              0x0118u
++#define U3D_TX2CSR0              0x0120u
++#define U3D_TX2CSR1              0x0124u
++#define U3D_TX2CSR2              0x0128u
++#define U3D_RX1CSR0              0x0210u
++#define U3D_RX1CSR1              0x0214u
++#define U3D_RX1CSR2              0x0218u
++#define U3D_RX1CSR3              0x021Cu
++#define U3D_FIFO0                0x0300u
++#define U3D_FIFO1                0x0310u
++#define U3D_DEVICE_CONF          0x0800u
++#define U3D_EP_RST               0x0804u
++#define U3D_POWER_MANAGEMENT     0x2404u
++#define U3D_COMMON_USB_INTR_EN   0x2418u
++#define U3D_COMMON_USB_INTR      0x241Cu
++
++/* EP0CSR bits */
++#define EP0_RXPKTRDY             (1u << 16)
++#define EP0_SETUPPKTRDY          (1u << 17)
++#define EP0_TXPKTRDY             (1u << 18)
++#define EP0_DATAEND              (1u << 19)
++#define EP0_DPHTX                (1u << 20)
++#define EP0_SENTSTALL            (1u << 22)
++#define EP0_SENDSTALL            (1u << 25)
++#define EP0_W1C_BITS             (~(EP0_RXPKTRDY | EP0_SETUPPKTRDY | EP0_SENTSTALL))
++
++/* TX/RX CSR0 bits */
++#define TX_TXPKTRDY              (1u << 16)
++#define TX_FLUSHFIFO             (1u << 20)
++#define TX_SENTSTALL             (1u << 22)
++#define TX_W1C_BITS              (~TX_SENTSTALL)
++#define RX_RXPKTRDY              (1u << 16)
++#define RX_SENTSTALL             (1u << 22)
++#define RX_W1C_BITS              (~(RX_SENTSTALL | RX_RXPKTRDY))
++
++/* Power management & common USB intr */
++#define HS_ENABLE                (1u << 5)
++#define SOFT_CONN                (1u << 6)
++#define RESET_INTR               (1u << 2)
++#define DEV_ADDR_MSK             (0x7Fu << 24)
++#define DEV_ADDR(x)              (((uint32_t)(x) & 0x7Fu) << 24)
++
++static inline uint32_t
++u_rd32(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++static inline void
++u_wr32(vm_offset_t base, uint32_t off, uint32_t val)
++{
++	*(volatile uint32_t *)(base + off) = val;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static inline void
++u_set32(vm_offset_t base, uint32_t off, uint32_t mask)
++{
++	u_wr32(base, off, u_rd32(base, off) | mask);
++}
++
++static inline void
++u_clr32(vm_offset_t base, uint32_t off, uint32_t mask)
++{
++	u_wr32(base, off, u_rd32(base, off) & ~mask);
++}
++
++static int g_usb_chan;
++
++static void
++usb_msleep(uint32_t ms)
++{
++	uint64_t dl;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &dl);
++	(void)thread_sleep_deadline(&g_usb_chan, dl, THREAD_UNINT);
++}
++
++/* ---- USB CDC-ACM Descriptors ---- */
++
++static const uint8_t dev_desc[18] = {
++	18, 0x01, 0x00, 0x02,       /* USB 2.00 */
++	0x02, 0x00, 0x00, 64,       /* CDC class, EP0 maxp 64 */
++	0x25, 0x05, 0xA7, 0xA4,     /* VID 0525, PID A4A7 (Linux CDC-ACM) */
++	0x00, 0x01,                 /* bcdDevice 1.00 */
++	1, 2, 3, 1                  /* iMfg, iProd, iSer, 1 config */
++};
++
++static const uint8_t dev_qual_desc[10] = {
++	10, 0x06, 0x00, 0x02, 0x02, 0x00, 0x00, 64, 1, 0
++};
++
++static uint8_t cfg_desc[67] = {
++	/* Configuration Descriptor */
++	9, 0x02, 67, 0, 2, 1, 0, 0xC0, 250,
++	/* Interface 0: CDC Communication */
++	9, 0x04, 0, 0, 1, 0x02, 0x02, 0x01, 0,
++	/* CDC Header */
++	5, 0x24, 0x00, 0x10, 0x01,
++	/* CDC Call Management */
++	5, 0x24, 0x01, 0x00, 0x01,
++	/* CDC ACM */
++	4, 0x24, 0x02, 0x02,
++	/* CDC Union */
++	5, 0x24, 0x06, 0x00, 0x01,
++	/* EP2 IN Interrupt (16B) */
++	7, 0x05, 0x82, 0x03, 16, 0, 10,
++	/* Interface 1: CDC Data */
++	9, 0x04, 1, 0, 2, 0x0A, 0x00, 0x00, 0,
++	/* EP1 IN Bulk (wMaxPacketSize patched at offset 57..58) */
++	7, 0x05, 0x81, 0x02, 0x00, 0x02, 0,
++	/* EP1 OUT Bulk (wMaxPacketSize patched at offset 64..65) */
++	7, 0x05, 0x01, 0x02, 0x00, 0x02, 0
++};
++
++static const uint8_t str_lang[4] = { 4, 0x03, 0x09, 0x04 };
++static const uint8_t str_mfg[] = {
++	12, 0x03, 'V',0,'o',0,'l',0,'l',0,'a',0
++};
++static const uint8_t str_prod[] = {
++	32, 0x03, 'A',0,'n',0,'s',0,'u',0,'z',0,' ',0,'i',0,'O',0,'S',0,' ',0,'D',0,'e',0,'b',0,'u',0,'g',0
++};
++static const uint8_t str_ser[] = {
++	18, 0x03, 'A',0,'N',0,'S',0,'U',0,'Z',0,'0',0,'0',0,'1',0
++};
++
++/* ---- Controller State ---- */
++
++static struct {
++	vm_offset_t mac;
++	vm_offset_t ippc;
++	vm_offset_t xsphy;
++	vm_offset_t toprgu;
++	enum { EP0_IDLE = 0, EP0_TX, EP0_TX_END, EP0_RX } ep0_st;
++	uint8_t     ep0_buf[128];
++	uint32_t    ep0_len;
++	uint32_t    ep0_pos;
++	bool        ep0_zlp;
++	uint8_t     line_coding[7];
++	bool        configured;
++	bool        dtr;
++	bool        stream_log;
++	uint16_t    bulk_maxp;
++	uint64_t    log_pos;
++	uint32_t    resets, setups, rx_pkts, tx_pkts;
++	char        cmd[128];
++	uint32_t    cmd_len;
++	char        txq[4096];
++	uint32_t    txq_head;
++	uint32_t    txq_tail;
++	bool        tx_need_zlp;
++} g_usb;
++
++static void
++fifo_read(vm_offset_t mac, uint32_t fifo_off, uint8_t *dst, uint32_t len)
++{
++	volatile uint32_t *f32 = (volatile uint32_t *)(mac + fifo_off);
++	uint32_t i = 0;
++	while (i + 4u <= len) {
++		uint32_t w = *f32;
++		dst[i]     = (uint8_t)(w & 0xFFu);
++		dst[i + 1] = (uint8_t)((w >> 8) & 0xFFu);
++		dst[i + 2] = (uint8_t)((w >> 16) & 0xFFu);
++		dst[i + 3] = (uint8_t)((w >> 24) & 0xFFu);
++		i += 4u;
++	}
++	if (i < len) {
++		uint32_t w = *f32;
++		for (uint32_t b = 0; i < len; b++, i++) {
++			dst[i] = (uint8_t)((w >> (b * 8u)) & 0xFFu);
++		}
++	}
++}
++
++static void
++fifo_write(vm_offset_t mac, uint32_t fifo_off, const uint8_t *src, uint32_t len)
++{
++	volatile uint32_t *f32 = (volatile uint32_t *)(mac + fifo_off);
++	volatile uint16_t *f16 = (volatile uint16_t *)(mac + fifo_off);
++	volatile uint8_t  *f8  = (volatile uint8_t  *)(mac + fifo_off);
++	uint32_t i = 0;
++	while (i + 4u <= len) {
++		uint32_t w = (uint32_t)src[i]
++		    | ((uint32_t)src[i + 1] << 8)
++		    | ((uint32_t)src[i + 2] << 16)
++		    | ((uint32_t)src[i + 3] << 24);
++		*f32 = w;
++		i += 4u;
++	}
++	if (i + 2u <= len) {
++		*f16 = (uint16_t)((uint16_t)src[i] | ((uint16_t)src[i + 1] << 8));
++		i += 2u;
++	}
++	if (i < len) {
++		*f8 = src[i];
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static void
++txq_put(const char *s, uint32_t len)
++{
++	for (uint32_t i = 0; i < len; i++) {
++		uint32_t next = (g_usb.txq_head + 1u) % (uint32_t)sizeof(g_usb.txq);
++		if (next == g_usb.txq_tail) {
++			break;
++		}
++		g_usb.txq[g_usb.txq_head] = s[i];
++		g_usb.txq_head = next;
++	}
++}
++
++static void
++txq_puts(const char *s)
++{
++	txq_put(s, (uint32_t)strlen(s));
++}
++
++static uint64_t
++parse_hex(const char *s)
++{
++	uint64_t v = 0;
++	while (*s == ' ') { s++; }
++	if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { s += 2; }
++	while (*s) {
++		char c = *s++;
++		uint64_t d;
++		if (c >= '0' && c <= '9') { d = (uint64_t)(c - '0'); }
++		else if (c >= 'a' && c <= 'f') { d = (uint64_t)(c - 'a' + 10); }
++		else if (c >= 'A' && c <= 'F') { d = (uint64_t)(c - 'A' + 10); }
++		else { break; }
++		v = (v << 4) | d;
++	}
++	return v;
++}
++
++static void
++usb_exec_cmd(const char *line)
++{
++	char out[256];
++	while (*line == ' ') { line++; }
++	if (*line == '\0') {
++		txq_puts("ansuz> ");
++		return;
++	}
++	if (strcmp(line, "help") == 0) {
++		txq_puts("Commands: help | info | log | tail | rd <pa> | wr <pa> <val> | reboot\r\n");
++	} else if (strcmp(line, "info") == 0) {
++		snprintf(out, sizeof(out),
++		    "ansuz-usb: maxp=%u cfg=%d dtr=%d stream=%d rst=%u setup=%u rx=%u tx=%u log_total=%llu\r\n",
++		    g_usb.bulk_maxp, g_usb.configured ? 1 : 0, g_usb.dtr ? 1 : 0,
++		    g_usb.stream_log ? 1 : 0, g_usb.resets, g_usb.setups,
++		    g_usb.rx_pkts, g_usb.tx_pkts, (unsigned long long)sweet_log_position());
++		txq_puts(out);
++	} else if (strcmp(line, "log") == 0) {
++		g_usb.stream_log = !g_usb.stream_log;
++		snprintf(out, sizeof(out), "live log stream: %s\r\n", g_usb.stream_log ? "ON" : "OFF");
++		txq_puts(out);
++	} else if (strcmp(line, "tail") == 0) {
++		uint64_t tot = sweet_log_position();
++		uint64_t p = (tot > 2048u) ? (tot - 2048u) : 0u;
++		char tmp[256];
++		while (p < tot) {
++			uint32_t n = sweet_log_copy(&p, tmp, (uint32_t)sizeof(tmp));
++			if (n == 0) { break; }
++			txq_put(tmp, n);
++		}
++		txq_puts("\r\n");
++	} else if (strncmp(line, "rd ", 3) == 0) {
++		uint64_t pa = parse_hex(line + 3);
++		uint64_t page = pa & ~0xFFFull;
++		uint32_t off = (uint32_t)(pa & 0xFFCu);
++		vm_offset_t va = ml_io_map((vm_offset_t)page, 0x1000u);
++		if (va != 0) {
++			uint32_t v = u_rd32(va, off);
++			snprintf(out, sizeof(out), "[0x%08llx] = 0x%08x\r\n",
++			    (unsigned long long)(page + off), v);
++			txq_puts(out);
++		} else {
++			txq_puts("ml_io_map failed\r\n");
++		}
++	} else if (strncmp(line, "wr ", 3) == 0) {
++		const char *p1 = line + 3;
++		const char *p2 = strchr(p1, ' ');
++		if (p2 != NULL) {
++			uint64_t pa = parse_hex(p1);
++			uint32_t val = (uint32_t)parse_hex(p2 + 1);
++			uint64_t page = pa & ~0xFFFull;
++			uint32_t off = (uint32_t)(pa & 0xFFCu);
++			vm_offset_t va = ml_io_map((vm_offset_t)page, 0x1000u);
++			if (va != 0) {
++				u_wr32(va, off, val);
++				snprintf(out, sizeof(out), "[0x%08llx] <- 0x%08x (now 0x%08x)\r\n",
++				    (unsigned long long)(page + off), val, u_rd32(va, off));
++				txq_puts(out);
++			}
++		} else {
++			txq_puts("usage: wr <phys_hex> <val_hex>\r\n");
++		}
++	} else if (strcmp(line, "reboot") == 0) {
++		txq_puts("rebooting...\r\n");
++		if (g_usb.toprgu != 0) {
++			u_wr32(g_usb.toprgu, 0x00u, 0x22000014u);
++			u_wr32(g_usb.toprgu, 0x14u, 0x1209u);
++		}
++	} else {
++		txq_puts("unknown cmd (try 'help')\r\n");
++	}
++	txq_puts("ansuz> ");
++}
++
++static void
++mtu3_config_bulk_eps(void)
++{
++	uint32_t spd = u_rd32(g_usb.mac, U3D_DEVICE_CONF) & 0x7u;
++	uint16_t maxp = (spd == 3u) ? 512u : 64u;
++	uint32_t seg = (spd == 3u) ? 9u : 6u; /* ilog2(512)=9, ilog2(64)=6 */
++	g_usb.bulk_maxp = maxp;
++
++	/* Reset TX1, RX1, TX2 */
++	u_wr32(g_usb.mac, U3D_EP_RST, (1u << 17) | (1u << 1) | (1u << 18));
++	u_wr32(g_usb.mac, U3D_EP_RST, 0u);
++
++	/* EP1 IN Bulk (PIO, no DMA): FIFO at 0x40 (unit 16B -> 4) */
++	u_wr32(g_usb.mac, U3D_TX1CSR0, (uint32_t)maxp);
++	u_wr32(g_usb.mac, U3D_TX1CSR1, (2u << 4)); /* BULK */
++	u_wr32(g_usb.mac, U3D_TX1CSR2, (seg << 16) | 4u);
++
++	/* EP1 OUT Bulk (PIO, no DMA): RX FIFO at 0x40 (unit 16B -> 4) */
++	u_wr32(g_usb.mac, U3D_RX1CSR0, (uint32_t)maxp);
++	u_wr32(g_usb.mac, U3D_RX1CSR1, (2u << 4)); /* BULK */
++	u_wr32(g_usb.mac, U3D_RX1CSR2, (seg << 16) | 4u);
++
++	/* EP2 IN Interrupt (16B): TX FIFO at 0x240 (unit 16B -> 0x24) */
++	u_wr32(g_usb.mac, U3D_TX2CSR0, 16u);
++	u_wr32(g_usb.mac, U3D_TX2CSR1, (3u << 4)); /* INT */
++	u_wr32(g_usb.mac, U3D_TX2CSR2, (4u << 16) | 0x24u);
++}
++
++static void
++ep0_send_next(void)
++{
++	uint32_t rem = g_usb.ep0_len - g_usb.ep0_pos;
++	uint32_t chunk = (rem > 64u) ? 64u : rem;
++	if (chunk > 0) {
++		fifo_write(g_usb.mac, U3D_FIFO0, g_usb.ep0_buf + g_usb.ep0_pos, chunk);
++		g_usb.ep0_pos += chunk;
++	}
++	if (chunk < 64u || (g_usb.ep0_pos == g_usb.ep0_len && !g_usb.ep0_zlp)) {
++		g_usb.ep0_st = EP0_TX_END;
++	}
++	uint32_t csr = u_rd32(g_usb.mac, U3D_EP0CSR) & EP0_W1C_BITS;
++	u_wr32(g_usb.mac, U3D_EP0CSR, csr | EP0_TXPKTRDY);
++}
++
++static void
++ep0_start_in(const uint8_t *data, uint32_t len, uint16_t wLength)
++{
++	if (len > wLength) { len = wLength; }
++	if (len > sizeof(g_usb.ep0_buf)) { len = (uint32_t)sizeof(g_usb.ep0_buf); }
++	memcpy(g_usb.ep0_buf, data, len);
++	g_usb.ep0_len = len;
++	g_usb.ep0_pos = 0;
++	g_usb.ep0_zlp = (len < wLength) && ((len & 63u) == 0u);
++	g_usb.ep0_st = EP0_TX;
++
++	uint32_t csr = u_rd32(g_usb.mac, U3D_EP0CSR) & EP0_W1C_BITS;
++	u_wr32(g_usb.mac, U3D_EP0CSR, csr | EP0_SETUPPKTRDY | EP0_DPHTX);
++	ep0_send_next();
++}
++
++static void
++ep0_handle_setup(void)
++{
++	uint8_t s[8];
++	uint32_t cnt = u_rd32(g_usb.mac, U3D_RXCOUNT0) & 0x7Fu;
++	if (cnt != 8u) {
++		uint32_t csr = u_rd32(g_usb.mac, U3D_EP0CSR) & EP0_W1C_BITS;
++		u_wr32(g_usb.mac, U3D_EP0CSR, csr | EP0_SETUPPKTRDY | EP0_SENDSTALL);
++		return;
++	}
++	fifo_read(g_usb.mac, U3D_FIFO0, s, 8u);
++	g_usb.setups++;
++
++	uint8_t bmReq = s[0];
++	uint8_t bReq  = s[1];
++	uint16_t wVal = (uint16_t)((uint16_t)s[2] | ((uint16_t)s[3] << 8));
++	uint16_t wLen = (uint16_t)((uint16_t)s[6] | ((uint16_t)s[7] << 8));
++	uint32_t csr = u_rd32(g_usb.mac, U3D_EP0CSR) & EP0_W1C_BITS;
++
++	/* Standard device/interface/endpoint requests */
++	if ((bmReq & 0x60u) == 0x00u) {
++		if (bReq == 0x06u) { /* GET_DESCRIPTOR */
++			uint8_t dtype = (uint8_t)(wVal >> 8);
++			uint8_t didx  = (uint8_t)(wVal & 0xFFu);
++			if (dtype == 0x01u) {
++				ep0_start_in(dev_desc, sizeof(dev_desc), wLen);
++				return;
++			} else if (dtype == 0x02u) {
++				uint32_t spd = u_rd32(g_usb.mac, U3D_DEVICE_CONF) & 0x7u;
++				uint16_t mp = (spd == 3u) ? 512u : 64u;
++				cfg_desc[57] = (uint8_t)(mp & 0xFFu);
++				cfg_desc[58] = (uint8_t)(mp >> 8);
++				cfg_desc[64] = (uint8_t)(mp & 0xFFu);
++				cfg_desc[65] = (uint8_t)(mp >> 8);
++				ep0_start_in(cfg_desc, sizeof(cfg_desc), wLen);
++				return;
++			} else if (dtype == 0x06u) {
++				ep0_start_in(dev_qual_desc, sizeof(dev_qual_desc), wLen);
++				return;
++			} else if (dtype == 0x03u) {
++				if (didx == 0) { ep0_start_in(str_lang, sizeof(str_lang), wLen); return; }
++				if (didx == 1) { ep0_start_in(str_mfg, sizeof(str_mfg), wLen); return; }
++				if (didx == 2) { ep0_start_in(str_prod, sizeof(str_prod), wLen); return; }
++				if (didx == 3) { ep0_start_in(str_ser, sizeof(str_ser), wLen); return; }
++			}
++		} else if (bReq == 0x05u) { /* SET_ADDRESS */
++			uint32_t dc = u_rd32(g_usb.mac, U3D_DEVICE_CONF) & ~DEV_ADDR_MSK;
++			u_wr32(g_usb.mac, U3D_DEVICE_CONF, dc | DEV_ADDR(wVal & 0x7Fu));
++			u_wr32(g_usb.mac, U3D_EP0CSR, csr | EP0_SETUPPKTRDY | EP0_DATAEND);
++			return;
++		} else if (bReq == 0x09u) { /* SET_CONFIGURATION */
++			g_usb.configured = ((wVal & 0xFFu) != 0);
++			if (g_usb.configured) {
++				mtu3_config_bulk_eps();
++				printf("ANSUZ USB: configured (maxp=%u)\n", g_usb.bulk_maxp);
++			}
++			u_wr32(g_usb.mac, U3D_EP0CSR, csr | EP0_SETUPPKTRDY | EP0_DATAEND);
++			return;
++		} else if (bReq == 0x00u) { /* GET_STATUS */
++			uint8_t st[2] = { 0x01, 0x00 };
++			ep0_start_in(st, 2u, wLen);
++			return;
++		} else if (bReq == 0x08u) { /* GET_CONFIGURATION */
++			uint8_t c = g_usb.configured ? 1u : 0u;
++			ep0_start_in(&c, 1u, wLen);
++			return;
++		} else if (bReq == 0x01u || bReq == 0x03u || bReq == 0x0Bu) { /* CLEAR/SET_FEATURE/SET_INTERFACE */
++			u_wr32(g_usb.mac, U3D_EP0CSR, csr | EP0_SETUPPKTRDY | EP0_DATAEND);
++			return;
++		}
++	} else if ((bmReq & 0x60u) == 0x20u) {
++		/* CDC Class requests */
++		if (bReq == 0x20u && wLen == 7u) { /* SET_LINE_CODING (OUT) */
++			g_usb.ep0_st = EP0_RX;
++			u_wr32(g_usb.mac, U3D_EP0CSR, (csr | EP0_SETUPPKTRDY) & ~EP0_DPHTX);
++			return;
++		} else if (bReq == 0x21u) { /* GET_LINE_CODING (IN) */
++			ep0_start_in(g_usb.line_coding, 7u, wLen);
++			return;
++		} else if (bReq == 0x22u) { /* SET_CONTROL_LINE_STATE */
++			bool new_dtr = ((wVal & 1u) != 0);
++			if (new_dtr && !g_usb.dtr) {
++				txq_puts("\r\n=== Ansuz iOS 16 USB Debug Console (type 'help') ===\r\nansuz> ");
++			}
++			g_usb.dtr = new_dtr;
++			u_wr32(g_usb.mac, U3D_EP0CSR, csr | EP0_SETUPPKTRDY | EP0_DATAEND);
++			return;
++		}
++	}
++
++	/* Unsupported request -> STALL */
++	u_wr32(g_usb.mac, U3D_EP0CSR, csr | EP0_SETUPPKTRDY | EP0_SENDSTALL);
++}
++
++static void
++usb_poll_once(void)
++{
++	/* Check USB bus reset */
++	uint32_t intr = u_rd32(g_usb.mac, U3D_COMMON_USB_INTR);
++	if (intr != 0) {
++		u_wr32(g_usb.mac, U3D_COMMON_USB_INTR, intr);
++		if (intr & RESET_INTR) {
++			g_usb.resets++;
++			g_usb.configured = false;
++			g_usb.dtr = false;
++			g_usb.ep0_st = EP0_IDLE;
++			uint32_t dc = u_rd32(g_usb.mac, U3D_DEVICE_CONF) & ~DEV_ADDR_MSK;
++			u_wr32(g_usb.mac, U3D_DEVICE_CONF, dc);
++			u_wr32(g_usb.mac, U3D_EP0CSR, 64u);
++		}
++	}
++
++	/* Poll EP0 */
++	uint32_t csr0 = u_rd32(g_usb.mac, U3D_EP0CSR);
++	if (csr0 & EP0_SENTSTALL) {
++		u_wr32(g_usb.mac, U3D_EP0CSR, (csr0 & EP0_W1C_BITS) | EP0_SENTSTALL);
++		g_usb.ep0_st = EP0_IDLE;
++	} else if (csr0 & EP0_SETUPPKTRDY) {
++		ep0_handle_setup();
++	} else if (g_usb.ep0_st == EP0_TX && (csr0 & EP0_TXPKTRDY) == 0) {
++		ep0_send_next();
++	} else if (g_usb.ep0_st == EP0_TX_END && (csr0 & EP0_TXPKTRDY) == 0) {
++		u_wr32(g_usb.mac, U3D_EP0CSR, (csr0 & EP0_W1C_BITS) | EP0_DATAEND);
++		g_usb.ep0_st = EP0_IDLE;
++	} else if (g_usb.ep0_st == EP0_RX && (csr0 & EP0_RXPKTRDY)) {
++		uint32_t cnt = u_rd32(g_usb.mac, U3D_RXCOUNT0) & 0x7Fu;
++		uint8_t tmp[64];
++		if (cnt > sizeof(tmp)) { cnt = (uint32_t)sizeof(tmp); }
++		fifo_read(g_usb.mac, U3D_FIFO0, tmp, cnt);
++		if (cnt == 7u) { memcpy(g_usb.line_coding, tmp, 7u); }
++		u_wr32(g_usb.mac, U3D_EP0CSR, (csr0 & EP0_W1C_BITS) | EP0_RXPKTRDY | EP0_DATAEND);
++		g_usb.ep0_st = EP0_IDLE;
++	}
++
++	if (!g_usb.configured) {
++		return;
++	}
++
++	/* Poll EP1 OUT (host -> phone) */
++	uint32_t rxcsr = u_rd32(g_usb.mac, U3D_RX1CSR0);
++	if (rxcsr & RX_RXPKTRDY) {
++		uint32_t cnt = (u_rd32(g_usb.mac, U3D_RX1CSR3) >> 16) & 0xFFFFu;
++		uint8_t buf[512];
++		if (cnt > sizeof(buf)) { cnt = (uint32_t)sizeof(buf); }
++		if (cnt > 0) {
++			fifo_read(g_usb.mac, U3D_FIFO1, buf, cnt);
++		}
++		u_wr32(g_usb.mac, U3D_RX1CSR0, (rxcsr & RX_W1C_BITS) | RX_RXPKTRDY);
++		g_usb.rx_pkts++;
++
++		for (uint32_t i = 0; i < cnt; i++) {
++			char c = (char)buf[i];
++			if (c == '\r' || c == '\n') {
++				txq_puts("\r\n");
++				g_usb.cmd[g_usb.cmd_len] = '\0';
++				usb_exec_cmd(g_usb.cmd);
++				g_usb.cmd_len = 0;
++			} else if (c == 0x7F || c == '\b') {
++				if (g_usb.cmd_len > 0) {
++					g_usb.cmd_len--;
++					txq_puts("\b \b");
++				}
++			} else if (c >= 0x20 && c < 0x7F && g_usb.cmd_len + 1u < sizeof(g_usb.cmd)) {
++				g_usb.cmd[g_usb.cmd_len++] = c;
++				txq_put(&c, 1u);
++			}
++		}
++	}
++
++	/* Stream live SWEETLOG into txq when DTR is active and stream_log is enabled */
++	if (g_usb.dtr && g_usb.stream_log) {
++		char lbuf[256];
++		uint32_t free_sp = (g_usb.txq_tail + (uint32_t)sizeof(g_usb.txq) - g_usb.txq_head - 1u)
++		    % (uint32_t)sizeof(g_usb.txq);
++		if (free_sp > 256u) {
++			uint32_t n = sweet_log_copy(&g_usb.log_pos, lbuf, (uint32_t)sizeof(lbuf));
++			if (n > 0) {
++				txq_put(lbuf, n);
++			}
++		}
++	}
++
++	/* Poll EP1 IN (phone -> host) */
++	uint32_t txcsr = u_rd32(g_usb.mac, U3D_TX1CSR0);
++	if ((txcsr & TX_TXPKTRDY) == 0) {
++		uint32_t avail = (g_usb.txq_head + (uint32_t)sizeof(g_usb.txq) - g_usb.txq_tail)
++		    % (uint32_t)sizeof(g_usb.txq);
++		if (avail > 0) {
++			uint32_t chunk = (avail > g_usb.bulk_maxp) ? (uint32_t)g_usb.bulk_maxp : avail;
++			uint8_t pkt[512];
++			for (uint32_t i = 0; i < chunk; i++) {
++				pkt[i] = (uint8_t)g_usb.txq[g_usb.txq_tail];
++				g_usb.txq_tail = (g_usb.txq_tail + 1u) % (uint32_t)sizeof(g_usb.txq);
++			}
++			fifo_write(g_usb.mac, U3D_FIFO1, pkt, chunk);
++			u_wr32(g_usb.mac, U3D_TX1CSR0, (txcsr & TX_W1C_BITS) | TX_TXPKTRDY);
++			g_usb.tx_pkts++;
++			g_usb.tx_need_zlp = (chunk == g_usb.bulk_maxp) && (avail == chunk);
++		} else if (g_usb.tx_need_zlp) {
++			u_wr32(g_usb.mac, U3D_TX1CSR0, (txcsr & TX_W1C_BITS) | TX_TXPKTRDY);
++			g_usb.tx_need_zlp = false;
++		}
++	}
++}
++
++static void
++ansuz_usb_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	g_usb.mac    = ml_io_map(MTU3_MAC_PA, MTU3_MAC_SIZE);
++	g_usb.ippc   = ml_io_map(MTU3_IPPC_PA, MTU3_IPPC_SIZE);
++	g_usb.xsphy  = ml_io_map(XSPHY_PA, XSPHY_SIZE);
++	g_usb.toprgu = ml_io_map(TOPRGU_PA, TOPRGU_SIZE);
++	if (g_usb.mac == 0 || g_usb.ippc == 0 || g_usb.xsphy == 0) {
++		printf("ANSUZ USB: ml_io_map failed\n");
++		return;
++	}
++
++	/* Default 115200 8N1 */
++	g_usb.line_coding[0] = 0x00; g_usb.line_coding[1] = 0xC2;
++	g_usb.line_coding[2] = 0x01; g_usb.line_coding[3] = 0x00;
++	g_usb.line_coding[6] = 8;
++	g_usb.stream_log = true;
++	g_usb.bulk_maxp = 512u;
++	g_usb.log_pos = sweet_log_position();
++
++	printf("ANSUZ USB: init hw_id=%08x sts1=%08x sts2=%08x u2ctrl=%08x pwr=%08x\n",
++	    u_rd32(g_usb.ippc, U3D_SSUSB_HW_ID),
++	    u_rd32(g_usb.ippc, U3D_SSUSB_IP_PW_STS1),
++	    u_rd32(g_usb.ippc, U3D_SSUSB_IP_PW_STS2),
++	    u_rd32(g_usb.ippc, U3D_SSUSB_U2_CTRL_0P),
++	    u_rd32(g_usb.mac, U3D_POWER_MANAGEMENT));
++
++	/* 1. Reset and power on MTU3 device + U2 port via IPPC */
++	u_set32(g_usb.ippc, U3D_SSUSB_IP_PW_CTRL0, SSUSB_IP_SW_RST);
++	usb_msleep(2);
++	u_clr32(g_usb.ippc, U3D_SSUSB_IP_PW_CTRL0, SSUSB_IP_SW_RST);
++	u_clr32(g_usb.ippc, U3D_SSUSB_IP_PW_CTRL2, SSUSB_IP_DEV_PDN);
++	u_clr32(g_usb.ippc, U3D_SSUSB_U2_CTRL_0P,
++	    SSUSB_U2_PORT_DIS | SSUSB_U2_PORT_PDN | SSUSB_U2_PORT_HOST | SSUSB_U2_PORT_VBUSVALID);
++	u_set32(g_usb.ippc, U3D_SSUSB_U2_CTRL_0P,
++	    SSUSB_U2_PORT_OTG_SEL | SSUSB_U2_PORT_FORCE_IDDIG | SSUSB_U2_PORT_RG_IDDIG);
++
++	for (int i = 0; i < 20; i++) {
++		if ((u_rd32(g_usb.ippc, U3D_SSUSB_IP_PW_STS2) & 1u) != 0) {
++			break;
++		}
++		usb_msleep(1);
++	}
++
++	/* 2. Power on XSPHY U2 port in Device mode */
++	u_clr32(g_usb.xsphy, XSP_U2PHYDTM0, 0x00BE0000u);
++	u_clr32(g_usb.xsphy, XSP_USBPHYACR6, (1u << 23));
++	u_set32(g_usb.xsphy, XSP_USBPHYACR6, (1u << 20));
++	u_set32(g_usb.xsphy, XSP_USBPHYACR0, (1u << 5));
++	u_clr32(g_usb.xsphy, XSP_U2PHYDTM1, (1u << 4));
++	u_set32(g_usb.xsphy, XSP_U2PHYDTM1, (1u << 9) | (1u << 5) | (1u << 2) | (1u << 1));
++
++	/* 3. Clean disconnect, configure EP0, then connect High-Speed */
++	u_clr32(g_usb.mac, U3D_POWER_MANAGEMENT, SOFT_CONN);
++	usb_msleep(20);
++	u_wr32(g_usb.mac, U3D_EP0CSR, 64u);
++	u_wr32(g_usb.mac, U3D_COMMON_USB_INTR_EN, 0x27u);
++	u_wr32(g_usb.mac, U3D_COMMON_USB_INTR, 0xFFFFFFFFu);
++	u_set32(g_usb.mac, U3D_POWER_MANAGEMENT, HS_ENABLE | SOFT_CONN);
++
++	printf("ANSUZ USB: ready sts1=%08x sts2=%08x pwr=%08x dtm1=%08x\n",
++	    u_rd32(g_usb.ippc, U3D_SSUSB_IP_PW_STS1),
++	    u_rd32(g_usb.ippc, U3D_SSUSB_IP_PW_STS2),
++	    u_rd32(g_usb.mac, U3D_POWER_MANAGEMENT),
++	    u_rd32(g_usb.xsphy, XSP_U2PHYDTM1));
++
++	for (;;) {
++		usb_poll_once();
++		usb_msleep(g_usb.configured ? 2u : 5u);
++	}
++}
++
++void
++ansuz_usb_init(void)
++{
++	uint32_t en = 1;
++	PE_parse_boot_argn("ansuz_usb", &en, sizeof(en));
++	if (en == 0) {
++		return;
++	}
++	thread_t th = THREAD_NULL;
++	kern_return_t kr = kernel_thread_start(ansuz_usb_thread, NULL, &th);
++	if (kr == KERN_SUCCESS && th != THREAD_NULL) {
++		thread_deallocate(th);
++	} else {
++		printf("ANSUZ USB: kernel_thread_start failed %d\n", kr);
++	}
++}
