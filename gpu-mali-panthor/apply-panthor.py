@@ -41,8 +41,8 @@ patch_file(
 # 3. libdrm-xnu/src/xf86drm_xnu.c: support Panthor CSF when kernel reports name=="panthor"
 patch_file(
     "libdrm-xnu/src/xf86drm_xnu.c",
-    '#include "libdrm/panfrost_drm.h"',
-    '#include "libdrm/panfrost_drm.h"\n#include "libdrm/panthor_drm.h"\n\n'
+    '#include "../../vgpu/vgpu.h"',
+    '#include "libdrm/panthor_drm.h"\n#include "../../vgpu/vgpu.h"\n\n'
     "/* Ansuz Mali-G615 MC2 Panthor CSF selector IDs (matches iokit/Kernel/arm/AnsuzGPU.h) */\n"
     "enum ansuz_panthor_sel {\n"
     "    AP_SEL_GET_VERSION = 0, AP_SEL_DEV_QUERY, AP_SEL_VM_CREATE, AP_SEL_VM_DESTROY,\n"
