@@ -354,7 +354,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +#endif /* _ANSUZ_GPU_H */
 --- /dev/null
 +++ b/iokit/Kernel/arm/AnsuzGPU.cpp
-@@ -0,0 +1,1728 @@
+@@ -0,0 +1,1734 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   MappleGPUAccelerator (IOAcceleratorES) — Mali-G615 MC2 Panthor CSF Driver
@@ -984,9 +984,11 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +		IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
 +		    MALI_GPU_PA + 0x10000ULL, page_size, kIODirectionIn);
 +		if (md == NULL) {
-+			kprintf("ANSUZ GPU: clientMemoryForType(FLUSH_ID) failed\n");
++			IOLog("ANSUZ GPU: clientMemoryForType(FLUSH_ID) failed\n");
 +			return kIOReturnNoMemory;
 +		}
++		IOLog("ANSUZ GPU: clientMemoryForType(FLUSH_ID) ok pa=0x%llx sz=%u\n",
++		    (unsigned long long)(MALI_GPU_PA + 0x10000ULL), (unsigned)page_size);
 +		*options = kIOMapInhibitCache | kIOMapReadOnly;
 +		*memory = md;
 +		return kIOReturnSuccess;
@@ -1045,6 +1047,10 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +	if (want == 0 || args == NULL || args->structureInput == NULL ||
 +	    args->structureInputSize < want || args->structureOutput == NULL ||
 +	    args->structureOutputSize < want) {
++		IOLog("ANSUZ GPU: ext BADARG sel=%u want=%zu in=%u out=%u\n",
++		    selector, want,
++		    args ? (unsigned)args->structureInputSize : 0u,
++		    args ? (unsigned)args->structureOutputSize : 0u);
 +		return kIOReturnBadArgument;
 +	}
 +	uint8_t tmp[128];
@@ -1062,10 +1068,10 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +	}
 +	{
 +		static uint32_t callLog = 0;
-+		if (callLog < 30u || ret != kIOReturnSuccess) {
-+			if (callLog < 50u) {
++		if (callLog < 40u || ret != kIOReturnSuccess) {
++			if (callLog < 60u) {
 +				callLog++;
-+				kprintf("ANSUZ GPU: ext sel=%u sz=%zu -> 0x%x\n",
++				IOLog("ANSUZ GPU: ext sel=%u sz=%zu -> 0x%x\n",
 +				    selector, want, (unsigned)ret);
 +			}
 +		}
@@ -1144,7 +1150,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +		static uint32_t errCount = 0;
 +		if (errCount < 32u) {
 +			errCount++;
-+			kprintf("ANSUZ GPU: sel=%u failed ret=0x%x\n", sel, (unsigned)r);
++			IOLog("ANSUZ GPU: sel=%u failed ret=0x%x\n", sel, (unsigned)r);
 +		}
 +	}
 +	return r;
