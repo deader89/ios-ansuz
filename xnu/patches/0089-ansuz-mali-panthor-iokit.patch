@@ -354,7 +354,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +#endif /* _ANSUZ_GPU_H */
 --- /dev/null
 +++ b/iokit/Kernel/arm/AnsuzGPU.cpp
-@@ -0,0 +1,1698 @@
+@@ -0,0 +1,1705 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   MappleGPUAccelerator (IOAcceleratorES) — Mali-G615 MC2 Panthor CSF Driver
@@ -764,6 +764,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +MappleGPUAccelerator::newUserClient(task_t owningTask, void *securityID, UInt32 type,
 +    IOUserClient **handler)
 +{
++	IOLog("ANSUZ GPU: newUserClient type=0x%x ready=%u\n", (unsigned)type, ansuz_gpu_get_hw()->ready);
 +	if (ansuz_gpu_get_hw()->ready == 0u) {
 +		return kIOReturnNotReady;
 +	}
@@ -1944,6 +1945,12 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +			m_dcache_clean(qu->rbInCpuVa, GPU_PAGE_SZ);
 +			m_wr32(hw->doorbells, (uint32_t)qu->doorbell * 0x10000u, 1u);
 +
++			static uint32_t sSubmitLogs = 0;
++			if (sSubmitLogs < 10u) {
++				sSubmitLogs++;
++				IOLog("ANSUZ GPU: GROUP_SUBMIT #%u csg=%d q=%u stream=0x%llx sz=%u\n",
++				    sSubmitLogs, g->csgSlot, qs.queue_index, qs.stream_addr, qs.stream_size);
++			}
 +			/* Wait for GPU SYNC_ADD64 completion (up to 3000 ms) */
 +			volatile uint64_t *syncPtr = (volatile uint64_t *)qu->syncMD->getBytesNoCopy();
 +			bool ok = false;
