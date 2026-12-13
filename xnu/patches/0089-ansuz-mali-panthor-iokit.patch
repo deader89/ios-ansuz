@@ -354,7 +354,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +#endif /* _ANSUZ_GPU_H */
 --- /dev/null
 +++ b/iokit/Kernel/arm/AnsuzGPU.cpp
-@@ -0,0 +1,1734 @@
+@@ -0,0 +1,1750 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   MappleGPUAccelerator (IOAcceleratorES) — Mali-G615 MC2 Panthor CSF Driver
@@ -1396,12 +1396,28 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +	}
 +	case PANTHOR_QUERY_MMU_INFO: {
 +		struct panthor_mmu_info *m = (struct panthor_mmu_info *)out;
-+		m->page_size_bitmap = GPU_PAGE_SZ;
++		m->page_size_bitmap = (uint64_t)GPU_PAGE_SZ | (uint64_t)page_size;
 +		outSz = sizeof(*m);
 +		break;
 +	}
 +	default:
 +		return kIOReturnBadArgument;
++	}
++
++	{
++		static uint32_t qLog = 0;
++		if (qLog < 10u) {
++			qLog++;
++			IOLog("ANSUZ GPU: DEV_QUERY type=%u reqSz=%u outSz=%zu ptr=0x%llx\n",
++			    a->type, a->size, outSz, (unsigned long long)a->pointer);
++			if (a->type == PANTHOR_QUERY_GPU_INFO && qLog <= 2u) {
++				struct panthor_gpu_info *g = (struct panthor_gpu_info *)out;
++				IOLog("ANSUZ GPU: GPU_INFO id=0x%x rev=0x%x tiler=0x%llx core=0x%x gf=0x%llx thr=0x%x/%u\n",
++				    g->gpu_id, g->gpu_rev, (unsigned long long)g->tiler_present,
++				    g->core_features, (unsigned long long)g->gpu_features,
++				    g->thread_features, g->max_threads);
++			}
++		}
 +	}
 +
 +	if (a->pointer == 0) {
