@@ -111,7 +111,22 @@ patch_file(
     "        case DRM_IOCTL_SYNCOBJ_SIGNAL:             psel = AP_SEL_SYNCOBJ_SIGNAL;     psz = sizeof(struct drm_syncobj_array); break;\n"
     "        case DRM_IOCTL_PANTHOR_BO_SET_LABEL:       return 0;\n"
     "        case DRM_IOCTL_PANTHOR_SET_USER_MMIO_OFFSET: return 0;\n"
-    "        default: errno = ENOSYS; return -1;\n"
+    "        case DRM_IOCTL_GET_CAP: {\n"
+    "            struct drm_get_cap *cap = (struct drm_get_cap *)arg;\n"
+    "            cap->value = 1;\n"
+    "            return 0;\n"
+    "        }\n"
+    "        default: {\n"
+    "            static int unk_log = 0;\n"
+    "            if (unk_log < 16) {\n"
+    "                unk_log++;\n"
+    "                char eb[128];\n"
+    "                snprintf(eb, sizeof eb, \"VMG[%s]: UNK panthor ioctl req=0x%lx\\n\", getprogname(), request);\n"
+    "                int cfd = open(\"/dev/console\", O_WRONLY | O_NOCTTY);\n"
+    "                if (cfd >= 0) { (void)write(cfd, eb, strlen(eb)); close(cfd); }\n"
+    "            }\n"
+    "            errno = ENOSYS; return -1;\n"
+    "        }\n"
     "        }\n"
     "        if (psel == AP_SEL_GEM_CLOSE) {\n"
     "            map_cache_drop(fd, ((struct drm_gem_close *)arg)->handle);\n"
@@ -244,7 +259,16 @@ patch_file(
     "    }",
 )
 
-# 4e. Log vmg_device_create success/failure to /dev/console
+# 4e. Log vmg_device_create success/failure to /dev/console (and enable Mesa log for vmprobe)
+patch_file(
+    "driver/vmg_screen.c",
+    "        dev->screen = panfrost_create_screen(dev->fd, &config, NULL);",
+    "        if (strcmp(getprogname(), \"vmprobe\") == 0) {\n"
+    "            setenv(\"MESA_LOG_FILE\", \"/dev/console\", 0);\n"
+    "            setenv(\"MESA_LOG_LEVEL\", \"warning\", 0);\n"
+    "        }\n"
+    "        dev->screen = panfrost_create_screen(dev->fd, &config, NULL);",
+)
 patch_file(
     "driver/vmg_screen.c",
     "    if (!dev->screen) {\n        snprintf(error, error_size, \"%s: screen creation failed\", which);",
