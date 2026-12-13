@@ -1,0 +1,63 @@
+From: ios-ansuz
+Subject: [PATCH] Wire SweetBattery (IOPMPowerSource) to MT6363 BATADC + USB VBUS
+
+- Polls ansuz_battery_read() (MT6363 AUXADC BATADC mV + USB VBUS/connection)
+  from SweetBattery::poll() when Qualcomm SPMI is not present
+- Starts the 15s periodic poll timer in SweetBattery::start() so battery
+  percentage and charging state update live in iOS
+
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -11,6 +11,8 @@
+ #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+ #include <pexpert/pexpert.h>
+ 
++extern "C" bool ansuz_battery_read(unsigned *mv_out, bool *usb_out);
++
+ extern "C" int sweet_spmi_init(void);
+ extern "C" int sweet_spmi_read(unsigned sid, unsigned address, uint8_t *value);
+ 
+@@ -211,6 +213,18 @@
+ void
+ SweetBattery::poll(void)
+ {
++	if (!fReal) {
++		unsigned mv = 0;
++		bool ext = false;
++		if (ansuz_battery_read(&mv, &ext)) {
++			unsigned pct = estimatePercent(mv);
++			bool full = ext && pct >= 99;
++			bool charging = ext && !full;
++			publish(pct, mv, charging ? 500 : -200, ext, ext, charging, full, true, false);
++			return;
++		}
++	}
++
+ 	uint8_t type, present, usb, path, charger, error, temperature;
+ 	uint16_t rawVoltage;
+ 	bool valid = fReal &&
+@@ -254,7 +268,7 @@
+ 	SweetBattery *self = OSDynamicCast(SweetBattery, owner);
+ 	if (self && self->fRunning) {
+ 		self->poll();
+-		sender->setTimeoutMS(30000);
++		sender->setTimeoutMS(15000);
+ 	}
+ }
+ 
+@@ -269,13 +283,13 @@
+ 	fReal = real == 1 && sweet_spmi_init() == 0;
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */
+ 	poll();
+-	if (fReal) {
++	{
+ 		fLoop = IOWorkLoop::workLoop();
+ 		fTimer = IOTimerEventSource::timerEventSource(this, &SweetBattery::timerFired);
+ 		if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
+ 			fTimerAdded = true;
+ 			fRunning = true;
+-			fTimer->setTimeoutMS(30000);
++			fTimer->setTimeoutMS(5000);
+ 		} else {
+ 			fReal = false;
+ 			poll();
