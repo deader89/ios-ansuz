@@ -354,7 +354,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +#endif /* _ANSUZ_GPU_H */
 --- /dev/null
 +++ b/iokit/Kernel/arm/AnsuzGPU.cpp
-@@ -0,0 +1,1705 @@
+@@ -0,0 +1,1715 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   MappleGPUAccelerator (IOAcceleratorES) — Mali-G615 MC2 Panthor CSF Driver
@@ -982,8 +982,9 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +{
 +	if (type == ANSUZ_GPU_FLUSH_ID_MMAP) {
 +		IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
-+		    MALI_GPU_PA + 0x10000ULL, 0x1000u, kIODirectionIn);
++		    MALI_GPU_PA + 0x10000ULL, page_size, kIODirectionIn);
 +		if (md == NULL) {
++			kprintf("ANSUZ GPU: clientMemoryForType(FLUSH_ID) failed\n");
 +			return kIOReturnNoMemory;
 +		}
 +		*options = kIOMapInhibitCache | kIOMapReadOnly;
@@ -1102,32 +1103,41 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +IOReturn
 +AnsuzGPUUserClient::dispatchLocked(uint32_t sel, void *buf, size_t /*sz*/)
 +{
++	IOReturn r;
 +	switch (sel) {
-+	case PANTHOR_SEL_GET_VERSION:        return selGetVersion((struct ansuz_gpu_version *)buf);
-+	case PANTHOR_SEL_DEV_QUERY:          return selDevQuery((struct panthor_dev_query *)buf);
-+	case PANTHOR_SEL_VM_CREATE:          return selVmCreate((struct panthor_vm_create *)buf);
-+	case PANTHOR_SEL_VM_DESTROY:         return selVmDestroy((struct panthor_vm_destroy *)buf);
-+	case PANTHOR_SEL_VM_BIND:            return selVmBind((struct panthor_vm_bind *)buf);
-+	case PANTHOR_SEL_VM_GET_STATE:       return selVmGetState((struct panthor_vm_get_state *)buf);
-+	case PANTHOR_SEL_BO_CREATE:          return selBoCreate((struct panthor_bo_create *)buf);
-+	case PANTHOR_SEL_BO_MMAP_OFFSET:     return selBoMmapOffset((struct panthor_bo_mmap_offset *)buf);
-+	case PANTHOR_SEL_GEM_CLOSE:          return selGemClose((struct panthor_gem_close *)buf);
-+	case PANTHOR_SEL_BO_SYNC:            return selBoSync((struct panthor_bo_sync *)buf);
-+	case PANTHOR_SEL_IMPORT_IOSURFACE:   return selImportIOSurface((struct panthor_import_iosurface *)buf);
-+	case PANTHOR_SEL_TILER_HEAP_CREATE:  return selTilerHeapCreate((struct panthor_tiler_heap_create *)buf);
-+	case PANTHOR_SEL_TILER_HEAP_DESTROY: return selTilerHeapDestroy((struct panthor_tiler_heap_destroy *)buf);
-+	case PANTHOR_SEL_GROUP_CREATE:       return selGroupCreate((struct panthor_group_create *)buf);
-+	case PANTHOR_SEL_GROUP_DESTROY:      return selGroupDestroy((struct panthor_group_destroy *)buf);
-+	case PANTHOR_SEL_GROUP_GET_STATE:    return selGroupGetState((struct panthor_group_get_state *)buf);
-+	case PANTHOR_SEL_GROUP_SUBMIT:       return selGroupSubmit((struct panthor_group_submit *)buf);
-+	case PANTHOR_SEL_SYNCOBJ_CREATE:     return selSyncobjCreate((struct panthor_syncobj_create *)buf);
-+	case PANTHOR_SEL_SYNCOBJ_DESTROY:    return selSyncobjDestroy((struct panthor_syncobj_destroy *)buf);
-+	case PANTHOR_SEL_SYNCOBJ_WAIT:       return selSyncobjWait((struct panthor_syncobj_wait *)buf);
-+	case PANTHOR_SEL_SYNCOBJ_RESET:      return selSyncobjReset((struct panthor_syncobj_array *)buf);
-+	case PANTHOR_SEL_SYNCOBJ_SIGNAL:     return selSyncobjSignal((struct panthor_syncobj_array *)buf);
-+	case PANTHOR_SEL_SYNCOBJ_TRANSFER:   return selSyncobjTransfer((struct panthor_syncobj_transfer *)buf);
-+	default:                             return kIOReturnUnsupported;
++	case PANTHOR_SEL_GET_VERSION:        r = selGetVersion((struct ansuz_gpu_version *)buf); break;
++	case PANTHOR_SEL_DEV_QUERY:          r = selDevQuery((struct panthor_dev_query *)buf); break;
++	case PANTHOR_SEL_VM_CREATE:          r = selVmCreate((struct panthor_vm_create *)buf); break;
++	case PANTHOR_SEL_VM_DESTROY:         r = selVmDestroy((struct panthor_vm_destroy *)buf); break;
++	case PANTHOR_SEL_VM_BIND:            r = selVmBind((struct panthor_vm_bind *)buf); break;
++	case PANTHOR_SEL_VM_GET_STATE:       r = selVmGetState((struct panthor_vm_get_state *)buf); break;
++	case PANTHOR_SEL_BO_CREATE:          r = selBoCreate((struct panthor_bo_create *)buf); break;
++	case PANTHOR_SEL_BO_MMAP_OFFSET:     r = selBoMmapOffset((struct panthor_bo_mmap_offset *)buf); break;
++	case PANTHOR_SEL_GEM_CLOSE:          r = selGemClose((struct panthor_gem_close *)buf); break;
++	case PANTHOR_SEL_BO_SYNC:            r = selBoSync((struct panthor_bo_sync *)buf); break;
++	case PANTHOR_SEL_IMPORT_IOSURFACE:   r = selImportIOSurface((struct panthor_import_iosurface *)buf); break;
++	case PANTHOR_SEL_TILER_HEAP_CREATE:  r = selTilerHeapCreate((struct panthor_tiler_heap_create *)buf); break;
++	case PANTHOR_SEL_TILER_HEAP_DESTROY: r = selTilerHeapDestroy((struct panthor_tiler_heap_destroy *)buf); break;
++	case PANTHOR_SEL_GROUP_CREATE:       r = selGroupCreate((struct panthor_group_create *)buf); break;
++	case PANTHOR_SEL_GROUP_DESTROY:      r = selGroupDestroy((struct panthor_group_destroy *)buf); break;
++	case PANTHOR_SEL_GROUP_GET_STATE:    r = selGroupGetState((struct panthor_group_get_state *)buf); break;
++	case PANTHOR_SEL_GROUP_SUBMIT:       r = selGroupSubmit((struct panthor_group_submit *)buf); break;
++	case PANTHOR_SEL_SYNCOBJ_CREATE:     r = selSyncobjCreate((struct panthor_syncobj_create *)buf); break;
++	case PANTHOR_SEL_SYNCOBJ_DESTROY:    r = selSyncobjDestroy((struct panthor_syncobj_destroy *)buf); break;
++	case PANTHOR_SEL_SYNCOBJ_WAIT:       r = selSyncobjWait((struct panthor_syncobj_wait *)buf); break;
++	case PANTHOR_SEL_SYNCOBJ_RESET:      r = selSyncobjReset((struct panthor_syncobj_array *)buf); break;
++	case PANTHOR_SEL_SYNCOBJ_SIGNAL:     r = selSyncobjSignal((struct panthor_syncobj_array *)buf); break;
++	case PANTHOR_SEL_SYNCOBJ_TRANSFER:   r = selSyncobjTransfer((struct panthor_syncobj_transfer *)buf); break;
++	default:                             r = kIOReturnUnsupported; break;
 +	}
++	if (r != kIOReturnSuccess) {
++		static uint32_t errCount = 0;
++		if (errCount < 32u) {
++			errCount++;
++			kprintf("ANSUZ GPU: sel=%u failed ret=0x%x\n", sel, (unsigned)r);
++		}
++	}
++	return r;
 +}
 +
 +/* ---- VM Page Table Helpers ---- */

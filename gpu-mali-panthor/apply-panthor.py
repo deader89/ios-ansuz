@@ -118,6 +118,17 @@ patch_file(
     "            bo_forget(fd, ((struct drm_gem_close *)arg)->handle);\n"
     "        }\n"
     "        int pr = vgpu_raw_ioctl(fd, psel, arg, psz);\n"
+    "        if (pr < 0) {\n"
+    "            static int err_log = 0;\n"
+    "            if (err_log < 24) {\n"
+    "                err_log++;\n"
+    "                char eb[128];\n"
+    "                snprintf(eb, sizeof eb, \"VMG[%s]: panthor ioctl sel=%u req=0x%lx -> %d\\n\",\n"
+    "                         getprogname(), psel, request, pr);\n"
+    "                int cfd = open(\"/dev/console\", O_WRONLY | O_NOCTTY);\n"
+    "                if (cfd >= 0) { (void)write(cfd, eb, strlen(eb)); close(cfd); }\n"
+    "            }\n"
+    "        }\n"
     "        return ret_errno(pr);\n"
     "    }\n"
     "    enum vgpu_selector sel;",
@@ -134,13 +145,19 @@ patch_file(
     '    d->name = strdup(pt ? "panthor" : "panfrost");',
 )
 
-# 4. Also route drmCloseBufferHandle and drmPrimeFDToHandle (IOSurface import) in Panthor mode
+# 4. Also route drmCloseBufferHandle, drmPrimeFDToHandle, and all drmSyncobj* calls in Panthor mode
 patch_file(
     "libdrm-xnu/src/xf86drm_xnu.c",
     "    int r = vgpu_ioctl(fd, VGPU_SEL_GEM_CLOSE, &c);",
     "    int r = is_panthor_fd(fd)\n"
     "        ? vgpu_raw_ioctl(fd, AP_SEL_GEM_CLOSE, &c, sizeof c)\n"
     "        : vgpu_ioctl(fd, VGPU_SEL_GEM_CLOSE, &c);",
+)
+
+patch_file(
+    "libdrm-xnu/src/xf86drm_xnu.c",
+    "static void flush_fd(int fd)\n{",
+    "static void flush_fd(int fd)\n{\n    if (is_panthor_fd(fd)) return;",
 )
 
 patch_file(
@@ -162,6 +179,97 @@ patch_file(
     "    struct vgpu_import_iosurface im = { .surface_id = sf.surface, .plane = sf.plane };\n"
     "    flush_fd(fd);\n"
     "    int r = vgpu_ioctl(fd, VGPU_SEL_IMPORT_IOSURFACE, &im);",
+)
+
+# 4b. Route all drmSyncobj* calls in xf86drm_xnu.c to AP_SEL_SYNCOBJ_* in Panthor mode
+for old_call, ap_sel, sz_expr in [
+    ("vgpu_ioctl(fd, VGPU_SEL_SYNCOBJ_CREATE, &c)", "AP_SEL_SYNCOBJ_CREATE", "sizeof c"),
+    ("vgpu_ioctl(fd, VGPU_SEL_SYNCOBJ_DESTROY, &d)", "AP_SEL_SYNCOBJ_DESTROY", "sizeof d"),
+    ("vgpu_ioctl(f.dev, VGPU_SEL_SYNCOBJ_DESTROY, &d)", "AP_SEL_SYNCOBJ_DESTROY", "sizeof d"),
+    ("vgpu_ioctl(g_sync[0].dev, VGPU_SEL_SYNCOBJ_DESTROY, &d)", "AP_SEL_SYNCOBJ_DESTROY", "sizeof d"),
+    ("vgpu_ioctl(fd, VGPU_SEL_SYNCOBJ_WAIT, &w)", "AP_SEL_SYNCOBJ_WAIT", "sizeof w"),
+    ("vgpu_ioctl(fd, VGPU_SEL_SYNCOBJ_RESET, &a)", "AP_SEL_SYNCOBJ_RESET", "sizeof a"),
+    ("vgpu_ioctl(fd, VGPU_SEL_SYNCOBJ_TRANSFER, &t)", "AP_SEL_SYNCOBJ_TRANSFER", "sizeof t"),
+]:
+    p = os.path.join(ROOT, "libdrm-xnu/src/xf86drm_xnu.c")
+    s = open(p, "r").read()
+    fd_arg = old_call.split("(")[1].split(",")[0]
+    arg_expr = old_call.split(",")[-1].rstrip(")").strip()
+    repl = f"(is_panthor_fd({fd_arg}) ? vgpu_raw_ioctl({fd_arg}, {ap_sel}, {arg_expr}, {sz_expr}) : {old_call})"
+    assert old_call in s, f"missing {old_call}"
+    open(p, "w").write(s.replace(old_call, repl))
+print("patched: libdrm-xnu/src/xf86drm_xnu.c (syncobj panthor routing)")
+
+# 4c. Implement drmSyncobjTimelineWait & drmSyncobjTransfer for Panthor mode
+patch_file(
+    "libdrm-xnu/src/xf86drm_xnu.c",
+    "int drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points, unsigned num_handles, int64_t timeout_nsec,\n"
+    "                           unsigned flags, uint32_t *first_signaled)\n"
+    "{ (void)fd; (void)handles; (void)points; (void)num_handles; (void)timeout_nsec; (void)flags; (void)first_signaled; errno = ENOSYS; return -ENOSYS; }\n"
+    "int drmSyncobjTransfer(int fd, uint32_t dst_handle, uint64_t dst_point, uint32_t src_handle, uint64_t src_point, uint32_t flags)\n"
+    "{ (void)fd; (void)dst_handle; (void)dst_point; (void)src_handle; (void)src_point; (void)flags; errno = ENOSYS; return -ENOSYS; }",
+    "int drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points, unsigned num_handles, int64_t timeout_nsec,\n"
+    "                           unsigned flags, uint32_t *first_signaled)\n"
+    "{\n"
+    "    (void)points;\n"
+    "    if (is_panthor_fd(fd))\n"
+    "        return drmSyncobjWait(fd, handles, num_handles, timeout_nsec, flags, first_signaled);\n"
+    "    errno = ENOSYS; return -ENOSYS;\n"
+    "}\n"
+    "int drmSyncobjTransfer(int fd, uint32_t dst_handle, uint64_t dst_point, uint32_t src_handle, uint64_t src_point, uint32_t flags)\n"
+    "{\n"
+    "    (void)dst_point; (void)src_point; (void)flags;\n"
+    "    if (is_panthor_fd(fd)) {\n"
+    "        struct vgpu_syncobj_transfer t = { .src = src_handle, .dst = dst_handle };\n"
+    "        int r = vgpu_raw_ioctl(fd, AP_SEL_SYNCOBJ_TRANSFER, &t, sizeof t);\n"
+    "        if (r) errno = -r;\n"
+    "        return r;\n"
+    "    }\n"
+    "    errno = ENOSYS; return -ENOSYS;\n"
+    "}",
+)
+
+# 4d. Log drmMap failures to /dev/console
+patch_file(
+    "libdrm-xnu/src/xf86drm_xnu.c",
+    "    void *p = vgpu_mmap(fd, (uint64_t)handle, map_size);\n    if (!p) return -errno;",
+    "    void *p = vgpu_mmap(fd, (uint64_t)handle, map_size);\n"
+    "    if (!p) {\n"
+    "        int e = errno;\n"
+    "        char eb[128];\n"
+    "        snprintf(eb, sizeof eb, \"VMG[%s]: drmMap(handle=0x%x sz=%zu) failed err=%d\\n\", getprogname(), (unsigned)handle, map_size, e);\n"
+    "        int cfd = open(\"/dev/console\", O_WRONLY | O_NOCTTY);\n"
+    "        if (cfd >= 0) { (void)write(cfd, eb, strlen(eb)); close(cfd); }\n"
+    "        return -e;\n"
+    "    }",
+)
+
+# 4e. Log vmg_device_create success/failure to /dev/console
+patch_file(
+    "driver/vmg_screen.c",
+    "    if (!dev->screen) {\n        snprintf(error, error_size, \"%s: screen creation failed\", which);",
+    "    if (!dev->screen) {\n"
+    "        snprintf(error, error_size, \"%s: screen creation failed\", which);\n"
+    "        { int cfd = open(\"/dev/console\", O_WRONLY | O_NOCTTY); if (cfd >= 0) { char eb[192]; snprintf(eb, sizeof eb, \"VMG[%s]: %s\\n\", getprogname(), error); (void)write(cfd, eb, strlen(eb)); close(cfd); } }",
+)
+patch_file(
+    "driver/vmg_screen.c",
+    "    snprintf(info->name, sizeof info->name, \"%s\", dev->screen->get_name(dev->screen));",
+    "    snprintf(info->name, sizeof info->name, \"%s\", dev->screen->get_name(dev->screen));\n"
+    "    { int cfd = open(\"/dev/console\", O_WRONLY | O_NOCTTY); if (cfd >= 0) { char eb[192]; snprintf(eb, sizeof eb, \"VMG[%s]: screen ready: %s\\n\", getprogname(), info->name); (void)write(cfd, eb, strlen(eb)); close(cfd); } }",
+)
+
+# 4f. Fix ARC double-release in ios/vmprobe.m when initWithAcceleratorPort: returns nil
+patch_file(
+    "ios/vmprobe.m",
+    "int main(int argc, char **argv) { @autoreleasepool {",
+    "@interface NSObject (VMProbeInit)\n- (instancetype)initWithAcceleratorPort:(uint32_t)port;\n@end\n\n"
+    "int main(int argc, char **argv) { @autoreleasepool {",
+)
+patch_file(
+    "ios/vmprobe.m",
+    "    id dev = cls ? [[cls alloc] performSelector:@selector(initWithAcceleratorPort:) withObject:nil] : nil;",
+    "    id dev = cls ? [[cls alloc] initWithAcceleratorPort:0] : nil;",
 )
 
 # 5. Add Mesa 26.2.6 patch for panthor_kmod.c FLUSH_ID MMIO mapping via drmMap/drmUnmap on Apple/XNU
