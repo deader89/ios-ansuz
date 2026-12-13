@@ -31,7 +31,7 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1: GPUEB Mailbox 0 power-on + GP
  }
 --- /dev/null
 +++ b/bsd/dev/ansuz_gpu.c
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,201 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   Mali-G615 MC2 (Valhall Gen 4 / CSF) Phase 1:
@@ -115,14 +115,16 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1: GPUEB Mailbox 0 power-on + GP
 +gpueb_send_cmd(vm_offset_t mbox, vm_offset_t ctrl, uint32_t cmd_id,
 +    uint32_t target, uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t *ret_val)
 +{
++	/* struct gpufreq_ipi_data: 8-byte aligned union u starts at offset +0x10 (pkt[4])! */
 +	uint32_t pkt[8] = {
 +		g_gpueb_magic,
 +		cmd_id,
 +		target,
++		0u,    /* 4-byte alignment padding before union u */
 +		arg0,
 +		arg1,
 +		arg2,
-+		0, 0
++		0u
 +	};
 +
 +	/* Clear any stale recv bit for pin 1 */
@@ -144,12 +146,12 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1: GPUEB Mailbox 0 power-on + GP
 +			uint32_t r0 = g_rd32(mbox, GPUEB_IPI_RECV_OFF + 0u);
 +			uint32_t r1 = g_rd32(mbox, GPUEB_IPI_RECV_OFF + 4u);
 +			uint32_t r2 = g_rd32(mbox, GPUEB_IPI_RECV_OFF + 8u);
-+			uint32_t r3 = g_rd32(mbox, GPUEB_IPI_RECV_OFF + 12u);
++			uint32_t r4 = g_rd32(mbox, GPUEB_IPI_RECV_OFF + 16u); /* u.return_value at +0x10 */
 +			g_wr32(ctrl, GPUEB_MBOX0_CLR_OFF, GPUEB_PIN_GPUFREQ_BIT);
 +			printf("ANSUZ GPU: GPUEB cmd=%u reply: magic=%08x cmd=%u target=%u ret=%d\n",
-+			    cmd_id, r0, r1, r2, (int)r3);
++			    cmd_id, r0, r1, r2, (int)r4);
 +			if (ret_val != NULL) {
-+				*ret_val = r3;
++				*ret_val = r4;
 +			}
 +			return 0;
 +		}
@@ -165,8 +167,9 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1: GPUEB Mailbox 0 power-on + GP
 +{
 +	vm_offset_t mbox = ml_io_map(GPUEB_MBOX_PAGE_PA, 0x1000u);
 +	vm_offset_t ctrl = ml_io_map(GPUEB_CTRL_PAGE_PA, 0x1000u);
++	vm_offset_t shmem = ml_io_map(0x7fe70000ULL, 0x4000u);
 +	vm_offset_t mali = ml_io_map(MALI_GPU_PA, MALI_GPU_SIZE);
-+	if (mbox == 0 || ctrl == 0 || mali == 0) {
++	if (mbox == 0 || ctrl == 0 || shmem == 0 || mali == 0) {
 +		printf("ANSUZ GPU: ml_io_map failed\n");
 +		return ENOMEM;
 +	}
@@ -180,6 +183,11 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1: GPUEB Mailbox 0 power-on + GP
 +	    g_rd32(mbox, GPUEB_GPR_OFF + 12u * 4u),
 +	    gpr13,
 +	    g_rd32(mbox, GPUEB_GPR_OFF + 14u * 4u));
++
++	/* Zero 16 KiB shared status buffer and register with GPUEB (CMD_INIT_SHARED_MEM = 0) */
++	bzero((void *)shmem, 0x4000u);
++	__asm__ volatile("dsb sy" ::: "memory");
++	(void)gpueb_send_cmd(mbox, ctrl, 0u, 0u, 0x7fe70000u, 0u, 0x4000u, NULL);
 +
 +	uint32_t ret = 0xFFFFFFFFu;
 +	if (gpueb_send_cmd(mbox, ctrl, CMD_POWER_CONTROL, 0u, 1u, 0u, 0u, &ret) != 0) {
