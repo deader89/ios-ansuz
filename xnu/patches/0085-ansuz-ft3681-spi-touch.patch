@@ -34,7 +34,7 @@ Subject: [PATCH] Add MT6878 SPMI (MT6369 VTP power), FT3681 SPI touch, GPIO butt
  
 --- /dev/null
 +++ b/bsd/dev/ansuz_touch.c
-@@ -0,0 +1,400 @@
+@@ -0,0 +1,402 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   - MT6878 PMIF-SPMI (0x1cc04000) to power on MT6369 VTP LDO (FT3681 VDD)
@@ -176,8 +176,8 @@ Subject: [PATCH] Add MT6878 SPMI (MT6369 VTP power), FT3681 SPI touch, GPIO butt
 +	if (g_pmif == NULL || spmi_wait_idle() != 0) {
 +		return EIO;
 +	}
-+	/* opc=3 (EXT_REG_READL), write=0, bc=0 (1 byte) */
-+	uint32_t acc = (3u << 30) | (0u << 29) | (0u << 24) | ((sid & 0xFu) << 20) | (addr & 0xFFFFu);
++	/* opc=3 (EXT_REG_READL), write=0, sid[27:24], bc[23:16]=0 (1 byte) */
++	uint32_t acc = (3u << 30) | (0u << 29) | ((sid & 0xFu) << 24) | (0u << 16) | (addr & 0xFFFFu);
 +	g_pmif[PMIF_SWINF_ACC / 4u] = acc;
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	for (int i = 0; i < 20000; i++) {
@@ -200,8 +200,8 @@ Subject: [PATCH] Add MT6878 SPMI (MT6369 VTP power), FT3681 SPI touch, GPIO butt
 +	}
 +	g_pmif[PMIF_SWINF_WDATA / 4u] = (uint32_t)val;
 +	__asm__ volatile("dsb sy" ::: "memory");
-+	/* opc=3 (EXT_REG_WRITEL), write=1, bc=0 (1 byte) */
-+	uint32_t acc = (3u << 30) | (1u << 29) | (0u << 24) | ((sid & 0xFu) << 20) | (addr & 0xFFFFu);
++	/* opc=3 (EXT_REG_WRITEL), write=1, sid[27:24], bc[23:16]=0 (1 byte) */
++	uint32_t acc = (3u << 30) | (1u << 29) | ((sid & 0xFu) << 24) | (0u << 16) | (addr & 0xFFFFu);
 +	g_pmif[PMIF_SWINF_ACC / 4u] = acc;
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	return spmi_wait_idle();
@@ -305,8 +305,10 @@ Subject: [PATCH] Add MT6878 SPMI (MT6369 VTP power), FT3681 SPI touch, GPIO butt
 +		    g_pmif[PMIF_SWINF_STA / 4u], pmic63_id, r1, pmic69_id, r2, vtp_en, r3, vtp_vsel, r4, kreg0);
 +		if (r3 == 0) {
 +			spmi_ok = 1;
++			prev_pwr = ((kreg0 & (1u << 1)) == 0);
++			prev_voldown = ((kreg0 & (1u << 3)) == 0);
 +			if (vtp_vsel == 0) {
-+				(void)spmi_write8(MT6369_SID, MT6369_VTP_VSEL, 0x0Bu); /* 3.0V */
++				(void)spmi_write8(MT6369_SID, MT6369_VTP_VSEL, 0x09u); /* 2.8V */
 +			}
 +			(void)spmi_write8(MT6369_SID, MT6369_VTP_EN, (uint8_t)(vtp_en | 0x01u));
 +			ansuz_msleep(20);
