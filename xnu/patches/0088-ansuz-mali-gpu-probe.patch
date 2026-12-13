@@ -81,7 +81,7 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1+2: GPUEB power-on + CSF MCU fi
  	uint32_t version, size;
 --- /dev/null
 +++ b/bsd/dev/ansuz_gpu.c
-@@ -0,0 +1,922 @@
+@@ -0,0 +1,924 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   Mali-G615 MC2 (Valhall Gen 4 / CSF) Phase 1 + Phase 2:
@@ -692,6 +692,8 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1+2: GPUEB power-on + CSF MCU fi
 +	uint64_t    rb_out_pa = ram_pa + ram_off;
 +	ram_off += GPU_PAGE_SIZE;
 +
++	bzero((void *)rb_in_va, 2u * GPU_PAGE_SIZE);
++	gpu_dcache_clean(rb_in_va, 2u * GPU_PAGE_SIZE);
 +	const uint32_t nc_rw_flags = CSF_IFACE_RD | CSF_IFACE_WR; /* CM=0 -> NC */
 +	if (mali_pt_map_page(&pool, l0, 0x04010000ULL, rb_in_pa,  nc_rw_flags) != 0 ||
 +	    mali_pt_map_page(&pool, l0, 0x04011000ULL, rb_out_pa, nc_rw_flags) != 0) {
