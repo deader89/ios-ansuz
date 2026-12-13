@@ -44,7 +44,7 @@ Subject: [PATCH] Add MT6878 MTU3 USB 2.0 CDC-ACM debug console + clear Orange St
  
 --- /dev/null
 +++ b/bsd/dev/ansuz_usb.c
-@@ -0,0 +1,772 @@
+@@ -0,0 +1,771 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   Polled MediaTek MTU3 USB 2.0 High-Speed CDC-ACM Serial Debug Console
@@ -656,7 +656,6 @@ Subject: [PATCH] Add MT6878 MTU3 USB 2.0 CDC-ACM debug console + clear Orange St
 +				}
 +			} else if (c >= 0x20 && c < 0x7F && g_usb.cmd_len + 1u < sizeof(g_usb.cmd)) {
 +				g_usb.cmd[g_usb.cmd_len++] = c;
-+				txq_put(&c, 1u);
 +			}
 +		}
 +	}

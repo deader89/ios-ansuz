@@ -31,7 +31,7 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1: GPUEB Mailbox 0 power-on + GP
  }
 --- /dev/null
 +++ b/bsd/dev/ansuz_gpu.c
-@@ -0,0 +1,194 @@
+@@ -0,0 +1,193 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   Mali-G615 MC2 (Valhall Gen 4 / CSF) Phase 1:
@@ -182,7 +182,6 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1: GPUEB Mailbox 0 power-on + GP
 +	    g_rd32(mbox, GPUEB_GPR_OFF + 14u * 4u));
 +
 +	uint32_t ret = 0xFFFFFFFFu;
-+	(void)gpueb_send_cmd(mbox, ctrl, 0u /* CMD_INIT_SHARED_MEM */, 0u, 0x7fe70000u, 0u, 0x4000u, NULL);
 +	if (gpueb_send_cmd(mbox, ctrl, CMD_POWER_CONTROL, 0u, 1u, 0u, 0u, &ret) != 0) {
 +		return ETIMEDOUT;
 +	}
@@ -208,7 +207,7 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1: GPUEB Mailbox 0 power-on + GP
 +static void
 +ansuz_gpu_thread(__unused void *arg, __unused wait_result_t wr)
 +{
-+	gpu_msleep(1000);
++	gpu_msleep(12000);
 +	(void)ansuz_gpu_probe();
 +}
 +

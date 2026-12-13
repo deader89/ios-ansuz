@@ -433,7 +433,7 @@ Subject: [PATCH] Add MT6878 SPMI (MT6369 VTP power), FT3681 SPI touch, GPIO butt
 +					}
 +				}
 +				uint32_t raw15 = (((uint32_t)hi << 8) | (uint32_t)lo) & 0x7FFFu;
-+				uint32_t mv = (raw15 * 7360u) >> 15;
++				uint32_t mv = (raw15 * 5520u) >> 15;
 +				if (!bat_logged) {
 +					bat_logged = true;
 +					printf("ANSUZ BAT: first hi=%02x lo=%02x raw15=%04x mv=%u\n", hi, lo, raw15, mv);
