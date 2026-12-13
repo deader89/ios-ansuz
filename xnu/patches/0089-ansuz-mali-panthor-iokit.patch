@@ -352,7 +352,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +#endif /* _ANSUZ_GPU_H */
 --- /dev/null
 +++ b/iokit/Kernel/arm/AnsuzGPU.cpp
-@@ -0,0 +1,1770 @@
+@@ -0,0 +1,1788 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   MappleGPUAccelerator (IOAcceleratorES) — Mali-G615 MC2 Panthor CSF Driver
@@ -1000,7 +1000,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +			return kIOReturnNotFound;
 +		}
 +		bo->mem->retain();
-+		*options = kIOMapWriteCombineCache;
++		*options = 0;
 +		*memory = bo->mem;
 +		return kIOReturnSuccess;
 +	});
@@ -1983,6 +1983,15 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +			memcpy(ringBase + off, instrs, sizeof(instrs));
 +			m_dcache_clean((vm_offset_t)(ringBase + off), sizeof(instrs));
 +
++			/* Clean all client BOs to DRAM so non-coherent Mali-G615 reads fresh streams/shaders */
++			for (uint32_t b = 0; b < kMaxBOs; b++) {
++				if (fState->bos[b].used && fState->bos[b].mem != NULL) {
++					IOBufferMemoryDescriptor *bmd = OSDynamicCast(IOBufferMemoryDescriptor, fState->bos[b].mem);
++					if (bmd != NULL) {
++						m_dcache_clean((vm_offset_t)bmd->getBytesNoCopy(), (size_t)fState->bos[b].size);
++					}
++				}
++			}
 +			qu->insert += sizeof(instrs);
 +			qu->syncSeq += 1ull;
 +			volatile uint64_t *rbIn = (volatile uint64_t *)qu->rbInCpuVa;
@@ -1996,7 +2005,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +				IOLog("ANSUZ GPU: GROUP_SUBMIT #%u csg=%d q=%u stream=0x%llx sz=%u\n",
 +				    sSubmitLogs, g->csgSlot, qs.queue_index, qs.stream_addr, qs.stream_size);
 +			}
-+			/* Wait for GPU SYNC_ADD64 completion (up to 3000 ms) */
++			/* Wait for GPU SYNC_ADD64 completion (up to 1000 ms) */
 +			volatile uint64_t *syncPtr = (volatile uint64_t *)qu->syncMD->getBytesNoCopy();
 +			bool ok = false;
 +			for (int w = 0; w < 1000; w++) {
@@ -2007,7 +2016,16 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +				}
 +				IOSleep(1);
 +			}
-+			if (!ok) {
++			if (ok) {
++				for (uint32_t b = 0; b < kMaxBOs; b++) {
++					if (fState->bos[b].used && fState->bos[b].mem != NULL) {
++						IOBufferMemoryDescriptor *bmd = OSDynamicCast(IOBufferMemoryDescriptor, fState->bos[b].mem);
++						if (bmd != NULL) {
++							m_dcache_flush((vm_offset_t)bmd->getBytesNoCopy(), (size_t)fState->bos[b].size);
++						}
++					}
++				}
++			} else {
 +				g->state |= 1u; /* TIMEDOUT */
 +				static uint32_t sToLogs = 0;
 +				if (sToLogs < 8u) {
