@@ -307,13 +307,13 @@ Subject: [PATCH] Add MT6878 SPMI (MT6369 VTP power), FT3681 SPI touch, GPIO butt
 +			spmi_ok = 1;
 +			prev_pwr = ((kreg0 & (1u << 1)) == 0);
 +			prev_voldown = ((kreg0 & (1u << 3)) == 0);
-+			if (vtp_vsel == 0) {
-+				(void)spmi_write8(MT6369_SID, MT6369_VTP_VSEL, 0x09u); /* 2.8V */
-+			}
++			/* ldo_volt_table2: 0x04=1.8V (boot default), 0x09=2.8V (required by FT3681) */
++			(void)spmi_write8(MT6369_SID, MT6369_VTP_VSEL, (uint8_t)((vtp_vsel & 0xF0u) | 0x09u));
 +			(void)spmi_write8(MT6369_SID, MT6369_VTP_EN, (uint8_t)(vtp_en | 0x01u));
 +			ansuz_msleep(20);
 +			(void)spmi_read8(MT6369_SID, MT6369_VTP_EN, &vtp_en);
-+			printf("ANSUZ SPMI: vtp_en after=%02x\n", vtp_en);
++			(void)spmi_read8(MT6369_SID, MT6369_VTP_VSEL, &vtp_vsel);
++			printf("ANSUZ SPMI: vtp_en after=%02x vsel after=%02x\n", vtp_en, vtp_vsel);
 +		}
 +	}
 +
