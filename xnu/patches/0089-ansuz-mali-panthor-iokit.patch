@@ -59,7 +59,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +#define ANSUZ_GPU_SERVICE_CLASS     "MappleGPUAccelerator"
 +#define ANSUZ_GPU_CLIENT_TYPE       0x76677075u /* 'vgpu' */
 +#define ANSUZ_GPU_UAPI_MAJOR        1u
-+#define ANSUZ_GPU_UAPI_MINOR        2u
++#define ANSUZ_GPU_UAPI_MINOR        0u
 +#define ANSUZ_GPU_TRAP_CALL         0u
 +#define ANSUZ_GPU_FLUSH_ID_MMAP     0x20000u    /* clientMemoryForType token for LATEST_FLUSH_ID */
 +
@@ -354,7 +354,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +#endif /* _ANSUZ_GPU_H */
 --- /dev/null
 +++ b/iokit/Kernel/arm/AnsuzGPU.cpp
-@@ -0,0 +1,1718 @@
+@@ -0,0 +1,1728 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   MappleGPUAccelerator (IOAcceleratorES) — Mali-G615 MC2 Panthor CSF Driver
@@ -1059,6 +1059,16 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +	if (ret == kIOReturnSuccess) {
 +		memcpy(args->structureOutput, tmp, want);
 +		args->structureOutputSize = (uint32_t)want;
++	}
++	{
++		static uint32_t callLog = 0;
++		if (callLog < 30u || ret != kIOReturnSuccess) {
++			if (callLog < 50u) {
++				callLog++;
++				kprintf("ANSUZ GPU: ext sel=%u sz=%zu -> 0x%x\n",
++				    selector, want, (unsigned)ret);
++			}
++		}
 +	}
 +	return ret;
 +}
