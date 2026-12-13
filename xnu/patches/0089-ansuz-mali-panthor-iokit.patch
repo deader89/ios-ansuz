@@ -354,7 +354,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +#endif /* _ANSUZ_GPU_H */
 --- /dev/null
 +++ b/iokit/Kernel/arm/AnsuzGPU.cpp
-@@ -0,0 +1,1688 @@
+@@ -0,0 +1,1698 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   MappleGPUAccelerator (IOAcceleratorES) — Mali-G615 MC2 Panthor CSF Driver
@@ -382,9 +382,6 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +#include "AnsuzGPU.h"
 +
 +extern "C" {
-+	int copyin(const user_addr_t uaddr, void *kaddr, size_t len);
-+	int copyout(const void *kaddr, user_addr_t uaddr, size_t len);
-+
 +	struct ansuz_gpu_hw {
 +		vm_offset_t mali;
 +		vm_offset_t doorbells;
@@ -638,11 +635,14 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +public:
 +	MappleGPUAccelerator *fAccel;
 +	task_t                fTask;
-+	AnsuzBO               fBOs[kMaxBOs];
-+	AnsuzVM               fVMs[kMaxVMs];
-+	AnsuzGroup            fGroups[kMaxGroups];
-+	AnsuzHeap             fHeaps[kMaxHeaps];
-+	AnsuzSyncobj          fSyncs[kMaxSyncobjs];
++	struct AnsuzClientState {
++		AnsuzBO      bos[kMaxBOs];
++		AnsuzVM      vms[kMaxVMs];
++		AnsuzGroup   groups[kMaxGroups];
++		AnsuzHeap    heaps[kMaxHeaps];
++		AnsuzSyncobj syncs[kMaxSyncobjs];
++	};
++	AnsuzClientState     *fState;
 +
 +	bool initWithTask(task_t owningTask, void *securityToken, UInt32 type,
 +	    OSDictionary *properties) APPLE_KEXT_OVERRIDE;
@@ -656,7 +656,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options,
 +	    IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
 +
-+	IOReturn trapCall(void *p1, void *p2);
++	IOReturn trapCall(void *p1, void *p2, void *p3, void *p4, void *p5, void *p6);
 +	IOReturn dispatchLocked(uint32_t sel, void *buf, size_t sz);
 +
 +	/* VM page table helpers */
@@ -912,46 +912,50 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +		return false;
 +	}
 +	fAccel = OSDynamicCast(MappleGPUAccelerator, provider);
-+	return fAccel != NULL;
++	if (fAccel == NULL) {
++		return false;
++	}
++	fState = IONewZeroData(AnsuzClientState, 1);
++	return fState != NULL;
 +}
 +
 +IOReturn
 +AnsuzGPUUserClient::clientClose(void)
 +{
-+	if (fAccel != NULL && fAccel->fGate != NULL) {
++	if (fAccel != NULL && fAccel->fGate != NULL && fState != NULL) {
 +		fAccel->fGate->runActionBlock(^IOReturn {
 +			for (uint32_t i = 0; i < kMaxGroups; i++) {
-+				if (fGroups[i].used) {
++				if (fState->groups[i].used) {
 +					groupDestroyLocked(i + 1u);
 +				}
 +			}
 +			for (uint32_t i = 0; i < kMaxHeaps; i++) {
-+				if (fHeaps[i].used) {
-+					if (fHeaps[i].ctxMD != NULL) {
-+						fHeaps[i].ctxMD->release();
++				if (fState->heaps[i].used) {
++					if (fState->heaps[i].ctxMD != NULL) {
++						fState->heaps[i].ctxMD->release();
 +					}
-+					for (uint32_t c = 0; c < fHeaps[i].chunkCount; c++) {
-+						if (fHeaps[i].chunks[c] != NULL) {
-+							fHeaps[i].chunks[c]->release();
++					for (uint32_t c = 0; c < fState->heaps[i].chunkCount; c++) {
++						if (fState->heaps[i].chunks[c] != NULL) {
++							fState->heaps[i].chunks[c]->release();
 +						}
 +					}
-+					bzero(&fHeaps[i], sizeof(fHeaps[i]));
++					bzero(&fState->heaps[i], sizeof(fState->heaps[i]));
 +				}
 +			}
 +			for (uint32_t i = 0; i < kMaxVMs; i++) {
-+				if (fVMs[i].used) {
++				if (fState->vms[i].used) {
 +					vmDestroyLocked(i + 1u);
 +				}
 +			}
 +			for (uint32_t i = 0; i < kMaxBOs; i++) {
-+				if (fBOs[i].used) {
-+					if (fBOs[i].mem != NULL) {
-+						fBOs[i].mem->release();
++				if (fState->bos[i].used) {
++					if (fState->bos[i].mem != NULL) {
++						fState->bos[i].mem->release();
 +					}
-+					if (fBOs[i].surface != NULL) {
-+						fBOs[i].surface->release();
++					if (fState->bos[i].surface != NULL) {
++						fState->bos[i].surface->release();
 +					}
-+					bzero(&fBOs[i], sizeof(fBOs[i]));
++					bzero(&fState->bos[i], sizeof(fState->bos[i]));
 +				}
 +			}
 +			return kIOReturnSuccess;
@@ -964,6 +968,10 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +void
 +AnsuzGPUUserClient::free(void)
 +{
++	if (fState != NULL) {
++		IODeleteData(fState, AnsuzClientState, 1);
++		fState = NULL;
++	}
 +	IOUserClient::free();
 +}
 +
@@ -985,7 +993,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +		return kIOReturnBadArgument;
 +	}
 +	return fAccel->fGate->runActionBlock(^IOReturn {
-+		AnsuzBO *bo = &fBOs[type - 1u];
++		AnsuzBO *bo = &fState->bos[type - 1u];
 +		if (!bo->used || bo->mem == NULL) {
 +			return kIOReturnNotFound;
 +		}
@@ -1038,12 +1046,13 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +		return kIOReturnBadArgument;
 +	}
 +	uint8_t tmp[128];
++	uint8_t *tmpPtr = tmp;
 +	if (want > sizeof(tmp)) {
 +		return kIOReturnBadArgument;
 +	}
 +	memcpy(tmp, args->structureInput, want);
 +	IOReturn ret = fAccel->fGate->runActionBlock(^IOReturn {
-+		return dispatchLocked(selector, tmp, want);
++		return dispatchLocked(selector, tmpPtr, want);
 +	});
 +	if (ret == kIOReturnSuccess) {
 +		memcpy(args->structureOutput, tmp, want);
@@ -1053,12 +1062,13 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +}
 +
 +IOReturn
-+AnsuzGPUUserClient::trapCall(void *p1, void *p2)
++AnsuzGPUUserClient::trapCall(void *p1, void *p2, void *, void *, void *, void *)
 +{
 +	uint32_t selector = (uint32_t)(uintptr_t)p1;
 +	user_addr_t uptr = (user_addr_t)(uintptr_t)p2;
 +	size_t want = selectorStructSize(selector);
 +	uint8_t tmp[128];
++	uint8_t *tmpPtr = tmp;
 +	if (want == 0 || want > sizeof(tmp) || uptr == 0) {
 +		return kIOReturnBadArgument;
 +	}
@@ -1066,7 +1076,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +		return kIOReturnVMError;
 +	}
 +	IOReturn ret = fAccel->fGate->runActionBlock(^IOReturn {
-+		return dispatchLocked(selector, tmp, want);
++		return dispatchLocked(selector, tmpPtr, want);
 +	});
 +	if (ret == kIOReturnSuccess && copyout(tmp, uptr, want) != 0) {
 +		return kIOReturnVMError;
@@ -1264,7 +1274,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +	if (vmId == 0u || vmId > kMaxVMs) {
 +		return;
 +	}
-+	AnsuzVM *vm = &fVMs[vmId - 1u];
++	AnsuzVM *vm = &fState->vms[vmId - 1u];
 +	if (!vm->used) {
 +		return;
 +	}
@@ -1297,7 +1307,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +{
 +	struct ansuz_gpu_hw *hw = ansuz_gpu_get_hw();
 +	vm_offset_t mali = hw->mali;
-+	uint8_t out[160];
++	uint64_t out[20];
 +	size_t outSz = 0;
 +	bzero(out, sizeof(out));
 +
@@ -1381,7 +1391,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +{
 +	uint32_t slot = kMaxVMs;
 +	for (uint32_t i = 0; i < kMaxVMs; i++) {
-+		if (!fVMs[i].used) {
++		if (!fState->vms[i].used) {
 +			slot = i;
 +			break;
 +		}
@@ -1393,7 +1403,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +	if (as < 0) {
 +		return kIOReturnNoResources;
 +	}
-+	AnsuzVM *vm = &fVMs[slot];
++	AnsuzVM *vm = &fState->vms[slot];
 +	bzero(vm, sizeof(*vm));
 +	uint64_t *l0 = NULL;
 +	uint64_t l0pa = 0;
@@ -1423,20 +1433,20 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +IOReturn
 +AnsuzGPUUserClient::selVmGetState(struct panthor_vm_get_state *a)
 +{
-+	if (a->vm_id == 0u || a->vm_id > kMaxVMs || !fVMs[a->vm_id - 1u].used) {
++	if (a->vm_id == 0u || a->vm_id > kMaxVMs || !fState->vms[a->vm_id - 1u].used) {
 +		return kIOReturnBadArgument;
 +	}
-+	a->state = fVMs[a->vm_id - 1u].state;
++	a->state = fState->vms[a->vm_id - 1u].state;
 +	return kIOReturnSuccess;
 +}
 +
 +IOReturn
 +AnsuzGPUUserClient::selVmBind(struct panthor_vm_bind *a)
 +{
-+	if (a->vm_id == 0u || a->vm_id > kMaxVMs || !fVMs[a->vm_id - 1u].used) {
++	if (a->vm_id == 0u || a->vm_id > kMaxVMs || !fState->vms[a->vm_id - 1u].used) {
 +		return kIOReturnBadArgument;
 +	}
-+	AnsuzVM *vm = &fVMs[a->vm_id - 1u];
++	AnsuzVM *vm = &fState->vms[a->vm_id - 1u];
 +	if (a->ops.count == 0u) {
 +		return kIOReturnSuccess;
 +	}
@@ -1451,10 +1461,10 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +		}
 +		uint32_t type = op.flags & PANTHOR_VM_BIND_OP_TYPE_MASK;
 +		if (type == PANTHOR_VM_BIND_OP_TYPE_MAP) {
-+			if (op.bo_handle == 0u || op.bo_handle > kMaxBOs || !fBOs[op.bo_handle - 1u].used) {
++			if (op.bo_handle == 0u || op.bo_handle > kMaxBOs || !fState->bos[op.bo_handle - 1u].used) {
 +				return kIOReturnBadArgument;
 +			}
-+			AnsuzBO *bo = &fBOs[op.bo_handle - 1u];
++			AnsuzBO *bo = &fState->bos[op.bo_handle - 1u];
 +			if (!vmMapDescriptor(vm, bo->mem, op.bo_offset, op.va, op.size, op.flags)) {
 +				return kIOReturnNoMemory;
 +			}
@@ -1470,9 +1480,9 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +			if (copyin((user_addr_t)(op.syncs.array + (uint64_t)s * ss), &sop,
 +			    ss < sizeof(sop) ? ss : sizeof(sop)) == 0 &&
 +			    (sop.flags & PANTHOR_SYNC_OP_SIGNAL) != 0u &&
-+			    sop.handle > 0u && sop.handle <= kMaxSyncobjs && fSyncs[sop.handle - 1u].used) {
-+				fSyncs[sop.handle - 1u].signaled = true;
-+				fSyncs[sop.handle - 1u].value = sop.timeline_value;
++			    sop.handle > 0u && sop.handle <= kMaxSyncobjs && fState->syncs[sop.handle - 1u].used) {
++				fState->syncs[sop.handle - 1u].signaled = true;
++				fState->syncs[sop.handle - 1u].value = sop.timeline_value;
 +			}
 +		}
 +	}
@@ -1487,7 +1497,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +{
 +	uint32_t slot = kMaxBOs;
 +	for (uint32_t i = 0; i < kMaxBOs; i++) {
-+		if (!fBOs[i].used) {
++		if (!fState->bos[i].used) {
 +			slot = i;
 +			break;
 +		}
@@ -1503,11 +1513,11 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +	}
 +	bzero(md->getBytesNoCopy(), (size_t)aligned);
 +	m_dcache_clean((vm_offset_t)md->getBytesNoCopy(), (size_t)aligned);
-+	fBOs[slot].used = true;
-+	fBOs[slot].mem = md;
-+	fBOs[slot].surface = NULL;
-+	fBOs[slot].size = aligned;
-+	fBOs[slot].flags = a->flags;
++	fState->bos[slot].used = true;
++	fState->bos[slot].mem = md;
++	fState->bos[slot].surface = NULL;
++	fState->bos[slot].size = aligned;
++	fState->bos[slot].flags = a->flags;
 +	a->size = aligned;
 +	a->handle = slot + 1u;
 +	return kIOReturnSuccess;
@@ -1516,7 +1526,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +IOReturn
 +AnsuzGPUUserClient::selBoMmapOffset(struct panthor_bo_mmap_offset *a)
 +{
-+	if (a->handle == 0u || a->handle > kMaxBOs || !fBOs[a->handle - 1u].used) {
++	if (a->handle == 0u || a->handle > kMaxBOs || !fState->bos[a->handle - 1u].used) {
 +		return kIOReturnBadArgument;
 +	}
 +	a->offset = (uint64_t)a->handle;
@@ -1526,10 +1536,10 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +IOReturn
 +AnsuzGPUUserClient::selGemClose(struct panthor_gem_close *a)
 +{
-+	if (a->handle == 0u || a->handle > kMaxBOs || !fBOs[a->handle - 1u].used) {
++	if (a->handle == 0u || a->handle > kMaxBOs || !fState->bos[a->handle - 1u].used) {
 +		return kIOReturnBadArgument;
 +	}
-+	AnsuzBO *bo = &fBOs[a->handle - 1u];
++	AnsuzBO *bo = &fState->bos[a->handle - 1u];
 +	if (bo->mem != NULL) {
 +		bo->mem->release();
 +	}
@@ -1549,8 +1559,8 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +		if (copyin((user_addr_t)(a->ops.array + (uint64_t)i * stride), &op, sizeof(op)) != 0) {
 +			return kIOReturnVMError;
 +		}
-+		if (op.handle > 0u && op.handle <= kMaxBOs && fBOs[op.handle - 1u].used) {
-+			AnsuzBO *bo = &fBOs[op.handle - 1u];
++		if (op.handle > 0u && op.handle <= kMaxBOs && fState->bos[op.handle - 1u].used) {
++			AnsuzBO *bo = &fState->bos[op.handle - 1u];
 +			IOBufferMemoryDescriptor *bmd = OSDynamicCast(IOBufferMemoryDescriptor, bo->mem);
 +			if (bmd != NULL) {
 +				size_t len = (op.size > 0u && op.offset + op.size <= bo->size) ?
@@ -1584,7 +1594,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +	}
 +	uint32_t slot = kMaxBOs;
 +	for (uint32_t i = 0; i < kMaxBOs; i++) {
-+		if (!fBOs[i].used) {
++		if (!fState->bos[i].used) {
 +			slot = i;
 +			break;
 +		}
@@ -1594,25 +1604,25 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +		return kIOReturnNoResources;
 +	}
 +	s->memory->retain();
-+	fBOs[slot].used = true;
-+	fBOs[slot].mem = s->memory;
-+	fBOs[slot].surface = s;
-+	fBOs[slot].size = (uint64_t)s->memory->getLength();
-+	fBOs[slot].flags = 0;
++	fState->bos[slot].used = true;
++	fState->bos[slot].mem = s->memory;
++	fState->bos[slot].surface = s;
++	fState->bos[slot].size = (uint64_t)s->memory->getLength();
++	fState->bos[slot].flags = 0;
 +	a->handle = slot + 1u;
-+	a->size = fBOs[slot].size;
++	a->size = fState->bos[slot].size;
 +	return kIOReturnSuccess;
 +}
 +
 +IOReturn
 +AnsuzGPUUserClient::selTilerHeapCreate(struct panthor_tiler_heap_create *a)
 +{
-+	if (a->vm_id == 0u || a->vm_id > kMaxVMs || !fVMs[a->vm_id - 1u].used) {
++	if (a->vm_id == 0u || a->vm_id > kMaxVMs || !fState->vms[a->vm_id - 1u].used) {
 +		return kIOReturnBadArgument;
 +	}
 +	uint32_t slot = kMaxHeaps;
 +	for (uint32_t i = 0; i < kMaxHeaps; i++) {
-+		if (!fHeaps[i].used) {
++		if (!fState->heaps[i].used) {
 +			slot = i;
 +			break;
 +		}
@@ -1620,8 +1630,8 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +	if (slot >= kMaxHeaps) {
 +		return kIOReturnNoResources;
 +	}
-+	AnsuzVM *vm = &fVMs[a->vm_id - 1u];
-+	AnsuzHeap *h = &fHeaps[slot];
++	AnsuzVM *vm = &fState->vms[a->vm_id - 1u];
++	AnsuzHeap *h = &fState->heaps[slot];
 +	bzero(h, sizeof(*h));
 +
 +	uint32_t nchunks = a->initial_chunk_count ? a->initial_chunk_count : 1u;
@@ -1681,10 +1691,10 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +IOReturn
 +AnsuzGPUUserClient::selTilerHeapDestroy(struct panthor_tiler_heap_destroy *a)
 +{
-+	if (a->handle == 0u || a->handle > kMaxHeaps || !fHeaps[a->handle - 1u].used) {
++	if (a->handle == 0u || a->handle > kMaxHeaps || !fState->heaps[a->handle - 1u].used) {
 +		return kIOReturnBadArgument;
 +	}
-+	AnsuzHeap *h = &fHeaps[a->handle - 1u];
++	AnsuzHeap *h = &fState->heaps[a->handle - 1u];
 +	if (h->ctxMD != NULL) {
 +		h->ctxMD->release();
 +	}
@@ -1700,13 +1710,13 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +IOReturn
 +AnsuzGPUUserClient::selGroupCreate(struct panthor_group_create *a)
 +{
-+	if (a->vm_id == 0u || a->vm_id > kMaxVMs || !fVMs[a->vm_id - 1u].used ||
++	if (a->vm_id == 0u || a->vm_id > kMaxVMs || !fState->vms[a->vm_id - 1u].used ||
 +	    a->queues.count == 0u || a->queues.count > kMaxQueues) {
 +		return kIOReturnBadArgument;
 +	}
 +	uint32_t slot = kMaxGroups;
 +	for (uint32_t i = 0; i < kMaxGroups; i++) {
-+		if (!fGroups[i].used) {
++		if (!fState->groups[i].used) {
 +			slot = i;
 +			break;
 +		}
@@ -1719,8 +1729,8 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +		return kIOReturnNoResources;
 +	}
 +	struct ansuz_gpu_hw *hw = ansuz_gpu_get_hw();
-+	AnsuzVM *vm = &fVMs[a->vm_id - 1u];
-+	AnsuzGroup *g = &fGroups[slot];
++	AnsuzVM *vm = &fState->vms[a->vm_id - 1u];
++	AnsuzGroup *g = &fState->groups[slot];
 +	bzero(g, sizeof(*g));
 +	g->used = true;
 +	g->vmId = a->vm_id;
@@ -1819,10 +1829,10 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +void
 +AnsuzGPUUserClient::groupDestroyLocked(uint32_t gid)
 +{
-+	if (gid == 0u || gid > kMaxGroups || !fGroups[gid - 1u].used) {
++	if (gid == 0u || gid > kMaxGroups || !fState->groups[gid - 1u].used) {
 +		return;
 +	}
-+	AnsuzGroup *g = &fGroups[gid - 1u];
++	AnsuzGroup *g = &fState->groups[gid - 1u];
 +	struct ansuz_gpu_hw *hw = ansuz_gpu_get_hw();
 +	uint32_t csgOff = 0x1000u + (uint32_t)g->csgSlot * hw->glb_group_stride;
 +	volatile uint32_t *csgCtrl = (volatile uint32_t *)(hw->shared_va + csgOff);
@@ -1862,10 +1872,10 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +IOReturn
 +AnsuzGPUUserClient::selGroupGetState(struct panthor_group_get_state *a)
 +{
-+	if (a->group_handle == 0u || a->group_handle > kMaxGroups || !fGroups[a->group_handle - 1u].used) {
++	if (a->group_handle == 0u || a->group_handle > kMaxGroups || !fState->groups[a->group_handle - 1u].used) {
 +		return kIOReturnBadArgument;
 +	}
-+	a->state = fGroups[a->group_handle - 1u].state;
++	a->state = fState->groups[a->group_handle - 1u].state;
 +	a->fatal_queues = 0;
 +	return kIOReturnSuccess;
 +}
@@ -1873,10 +1883,10 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +IOReturn
 +AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
 +{
-+	if (a->group_handle == 0u || a->group_handle > kMaxGroups || !fGroups[a->group_handle - 1u].used) {
++	if (a->group_handle == 0u || a->group_handle > kMaxGroups || !fState->groups[a->group_handle - 1u].used) {
 +		return kIOReturnBadArgument;
 +	}
-+	AnsuzGroup *g = &fGroups[a->group_handle - 1u];
++	AnsuzGroup *g = &fState->groups[a->group_handle - 1u];
 +	struct ansuz_gpu_hw *hw = ansuz_gpu_get_hw();
 +	uint32_t qStride = a->queue_submits.stride ?
 +	    a->queue_submits.stride : (uint32_t)sizeof(struct panthor_queue_submit);
@@ -1958,9 +1968,9 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +			if (copyin((user_addr_t)(qs.syncs.array + (uint64_t)s * ss), &sop,
 +			    ss < sizeof(sop) ? ss : sizeof(sop)) == 0 &&
 +			    (sop.flags & PANTHOR_SYNC_OP_SIGNAL) != 0u &&
-+			    sop.handle > 0u && sop.handle <= kMaxSyncobjs && fSyncs[sop.handle - 1u].used) {
-+				fSyncs[sop.handle - 1u].signaled = true;
-+				fSyncs[sop.handle - 1u].value = sop.timeline_value;
++			    sop.handle > 0u && sop.handle <= kMaxSyncobjs && fState->syncs[sop.handle - 1u].used) {
++				fState->syncs[sop.handle - 1u].signaled = true;
++				fState->syncs[sop.handle - 1u].value = sop.timeline_value;
 +			}
 +		}
 +	}
@@ -1971,10 +1981,10 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +AnsuzGPUUserClient::selSyncobjCreate(struct panthor_syncobj_create *a)
 +{
 +	for (uint32_t i = 0; i < kMaxSyncobjs; i++) {
-+		if (!fSyncs[i].used) {
-+			fSyncs[i].used = true;
-+			fSyncs[i].signaled = (a->flags & 1u) != 0u;
-+			fSyncs[i].value = 0;
++		if (!fState->syncs[i].used) {
++			fState->syncs[i].used = true;
++			fState->syncs[i].signaled = (a->flags & 1u) != 0u;
++			fState->syncs[i].value = 0;
 +			a->handle = i + 1u;
 +			return kIOReturnSuccess;
 +		}
@@ -1985,10 +1995,10 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +IOReturn
 +AnsuzGPUUserClient::selSyncobjDestroy(struct panthor_syncobj_destroy *a)
 +{
-+	if (a->handle == 0u || a->handle > kMaxSyncobjs || !fSyncs[a->handle - 1u].used) {
++	if (a->handle == 0u || a->handle > kMaxSyncobjs || !fState->syncs[a->handle - 1u].used) {
 +		return kIOReturnBadArgument;
 +	}
-+	bzero(&fSyncs[a->handle - 1u], sizeof(fSyncs[a->handle - 1u]));
++	bzero(&fState->syncs[a->handle - 1u], sizeof(fState->syncs[a->handle - 1u]));
 +	return kIOReturnSuccess;
 +}
 +
@@ -2005,8 +2015,8 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +	for (uint32_t i = 0; i < a->count_handles && i < 64u; i++) {
 +		uint32_t h = 0;
 +		if (copyin((user_addr_t)(a->handles + (uint64_t)i * 4u), &h, 4u) == 0 &&
-+		    h > 0u && h <= kMaxSyncobjs && fSyncs[h - 1u].used) {
-+			fSyncs[h - 1u].signaled = false;
++		    h > 0u && h <= kMaxSyncobjs && fState->syncs[h - 1u].used) {
++			fState->syncs[h - 1u].signaled = false;
 +		}
 +	}
 +	return kIOReturnSuccess;
@@ -2018,8 +2028,8 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +	for (uint32_t i = 0; i < a->count_handles && i < 64u; i++) {
 +		uint32_t h = 0;
 +		if (copyin((user_addr_t)(a->handles + (uint64_t)i * 4u), &h, 4u) == 0 &&
-+		    h > 0u && h <= kMaxSyncobjs && fSyncs[h - 1u].used) {
-+			fSyncs[h - 1u].signaled = true;
++		    h > 0u && h <= kMaxSyncobjs && fState->syncs[h - 1u].used) {
++			fState->syncs[h - 1u].signaled = true;
 +		}
 +	}
 +	return kIOReturnSuccess;
@@ -2028,12 +2038,12 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +IOReturn
 +AnsuzGPUUserClient::selSyncobjTransfer(struct panthor_syncobj_transfer *a)
 +{
-+	if (a->dst_handle == 0u || a->dst_handle > kMaxSyncobjs || !fSyncs[a->dst_handle - 1u].used ||
-+	    a->src_handle == 0u || a->src_handle > kMaxSyncobjs || !fSyncs[a->src_handle - 1u].used) {
++	if (a->dst_handle == 0u || a->dst_handle > kMaxSyncobjs || !fState->syncs[a->dst_handle - 1u].used ||
++	    a->src_handle == 0u || a->src_handle > kMaxSyncobjs || !fState->syncs[a->src_handle - 1u].used) {
 +		return kIOReturnBadArgument;
 +	}
-+	fSyncs[a->dst_handle - 1u].signaled = fSyncs[a->src_handle - 1u].signaled;
-+	fSyncs[a->dst_handle - 1u].value = fSyncs[a->src_handle - 1u].value;
++	fState->syncs[a->dst_handle - 1u].signaled = fState->syncs[a->src_handle - 1u].signaled;
++	fState->syncs[a->dst_handle - 1u].value = fState->syncs[a->src_handle - 1u].value;
 +	return kIOReturnSuccess;
 +}
 +
