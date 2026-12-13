@@ -31,7 +31,7 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1: GPUEB Mailbox 0 power-on + GP
  }
 --- /dev/null
 +++ b/bsd/dev/ansuz_gpu.c
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,185 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   Mali-G615 MC2 (Valhall Gen 4 / CSF) Phase 1:
@@ -201,8 +201,6 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1: GPUEB Mailbox 0 power-on + GP
 +{
 +	gpu_msleep(1000);
 +	(void)ansuz_gpu_probe();
-+	(void)thread_terminate(current_thread());
-+	thread_block(THREAD_CONTINUE_NULL);
 +}
 +
 +void

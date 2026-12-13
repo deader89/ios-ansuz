@@ -8,14 +8,16 @@ Subject: [PATCH] Wire SweetBattery (IOPMPowerSource) to MT6363 BATADC + USB VBUS
 
 --- a/iokit/Kernel/arm/SweetBattery.cpp
 +++ b/iokit/Kernel/arm/SweetBattery.cpp
-@@ -11,6 +11,8 @@
+@@ -11,9 +11,10 @@
  #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+ #include <libkern/c++/OSCollectionIterator.h>
  #include <pexpert/pexpert.h>
- 
-+extern "C" bool ansuz_battery_read(unsigned *mv_out, bool *usb_out);
-+
+ /* bsd/dev/sweet_spmi.c */
  extern "C" int sweet_spmi_init(void);
- extern "C" int sweet_spmi_read(unsigned sid, unsigned address, uint8_t *value);
+ extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
++extern "C" bool ansuz_battery_read(unsigned *mv_out, bool *usb_out);
+ 
+ class SweetBattery : public IOPMPowerSource {
  
 @@ -211,6 +213,18 @@
  void
