@@ -352,7 +352,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +#endif /* _ANSUZ_GPU_H */
 --- /dev/null
 +++ b/iokit/Kernel/arm/AnsuzGPU.cpp
-@@ -0,0 +1,1819 @@
+@@ -0,0 +1,1826 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   MappleGPUAccelerator (IOAcceleratorES) — Mali-G615 MC2 Panthor CSF Driver
@@ -2063,20 +2063,27 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +					sToLogs++;
 +					uint32_t csgOff = 0x1000u + (uint32_t)g->csgSlot * hw->glb_group_stride;
 +					volatile uint32_t *csgCtrl = (volatile uint32_t *)(hw->shared_va + csgOff);
-+					uint32_t csOff = csgOff + 0x18u + qs.queue_index * csgCtrl[5];
++					uint32_t csOff = csgOff + 0x40u + qs.queue_index * csgCtrl[6];
 +					volatile uint32_t *csCtrl = (volatile uint32_t *)(hw->shared_va + csOff);
-+					volatile uint32_t *csOut  = (volatile uint32_t *)(hw->shared_va + (csCtrl[2] - CSF_SHARED_VA));
++					uint32_t csOutVa = csCtrl[2];
++					uint32_t cfault = 0, cfatal = 0;
++					uint64_t cfinfo = 0;
 +					m_dcache_flush(hw->shared_va, hw->shared_size);
++					if (csOutVa >= CSF_SHARED_VA && (csOutVa - CSF_SHARED_VA) + 64u <= hw->shared_size) {
++						volatile uint32_t *csOut = (volatile uint32_t *)(hw->shared_va + (csOutVa - CSF_SHARED_VA));
++						cfault = csOut[8];
++						cfatal = csOut[10];
++						cfinfo = *(volatile uint64_t *)(csOut + 12);
++					}
 +					m_dcache_flush(qu->rbOutCpuVa, GPU_PAGE_SZ);
 +					uint64_t ext = *(volatile uint64_t *)qu->rbOutCpuVa;
 +					AnsuzVM *vm = (g->vmId > 0u && g->vmId <= kMaxVMs) ? &fState->vms[g->vmId - 1u] : NULL;
 +					uint32_t asSlot = (vm && vm->asSlot >= 0) ? (uint32_t)vm->asSlot : 1u;
 +					uint32_t fs = m_rd32(hw->mali, MALI_AS_BASE(asSlot) + MALI_AS_FAULTSTATUS);
 +					uint64_t fa = m_rd64(hw->mali, MALI_AS_BASE(asSlot) + MALI_AS_FAULTADDR_LO);
-+					IOLog("ANSUZ GPU: GROUP_SUBMIT timeout (seq=%llu got=%llu ins=%llu ext=%llu fault=0x%x fatal=0x%x fi=0x%llx as%u=0x%x@0x%llx)\n",
-+					    qu->syncSeq, *syncPtr, qu->insert, ext,
-+					    csOut[8], csOut[10], *(volatile uint64_t *)(csOut + 12),
-+					    asSlot, fs, fa);
++					IOLog("ANSUZ GPU: GROUP_SUBMIT timeout (csg=%d seq=%llu got=%llu ins=%llu ext=%llu fault=0x%x fatal=0x%x fi=0x%llx as%u=0x%x@0x%llx)\n",
++					    g->csgSlot, qu->syncSeq, *syncPtr, qu->insert, ext,
++					    cfault, cfatal, cfinfo, asSlot, fs, fa);
 +				}
 +			}
 +		}
