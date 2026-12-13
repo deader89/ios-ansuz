@@ -81,7 +81,7 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1+2: GPUEB power-on + CSF MCU fi
  	uint32_t version, size;
 --- /dev/null
 +++ b/bsd/dev/ansuz_gpu.c
-@@ -0,0 +1,607 @@
+@@ -0,0 +1,801 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   Mali-G615 MC2 (Valhall Gen 4 / CSF) Phase 1 + Phase 2:
@@ -184,6 +184,7 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1+2: GPUEB power-on + CSF MCU fi
 +#define MALI_AS_COMMAND          0x18u
 +#define   MALI_AS_CMD_UPDATE     1u
 +#define   MALI_AS_CMD_LOCK       2u
++#define   MALI_AS_CMD_FLUSH_PT   4u
 +#define   MALI_AS_CMD_FLUSH_MEM  5u
 +#define MALI_AS_FAULTSTATUS      0x1Cu
 +#define MALI_AS_FAULTADDR_LO     0x20u
@@ -599,16 +600,209 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1+2: GPUEB power-on + CSF MCU fi
 +	/* 7. Invalidate CPU D-cache on CSF Shared Interface (VA 0x04000000) and read GLB_CONTROL */
 +	gpu_dcache_flush(shared_va, shared_size);
 +	volatile uint32_t *glb = (volatile uint32_t *)shared_va;
-+	uint32_t glb_ver   = glb[0];
-+	uint32_t glb_feat  = glb[1];
-+	uint32_t glb_in    = glb[2];
-+	uint32_t glb_out   = glb[3];
-+	uint32_t glb_gnum  = glb[4];
-+	uint32_t glb_gstr  = glb[5];
++	uint32_t glb_ver    = glb[0];
++	uint32_t glb_feat   = glb[1];
++	uint32_t glb_in_va  = glb[2];
++	uint32_t glb_out_va = glb[3];
++	uint32_t glb_gnum   = glb[4];
++	uint32_t glb_gstr   = glb[5];
 +	printf("ANSUZ GPU: CSF GLB_VERSION=%u.%u.%u (0x%08x) FEAT=%08x IN=%08x OUT=%08x GROUPS=%u STRIDE=0x%x\n",
 +	    glb_ver >> 24, (glb_ver >> 16) & 0xffu, glb_ver & 0xffffu,
-+	    glb_ver, glb_feat, glb_in, glb_out, glb_gnum, glb_gstr);
-+	return (glb_ver != 0u) ? 0 : EIO;
++	    glb_ver, glb_feat, glb_in_va, glb_out_va, glb_gnum, glb_gstr);
++	if (glb_ver == 0u || glb_in_va < CSF_MCU_SHARED_VA || glb_out_va < CSF_MCU_SHARED_VA) {
++		return EIO;
++	}
++
++	/* ---- Phase 3A: GLB_PING + CSG 0 / CS 0 real Mali-G615 CSF job execution ---- */
++	vm_offset_t doorbells = ml_io_map(MALI_GPU_PA + 0x80000ULL, 0x20000u);
++	if (doorbells == 0) {
++		printf("ANSUZ GPU: doorbell ml_io_map failed\n");
++		return ENOMEM;
++	}
++
++	volatile uint32_t *glb_in  = (volatile uint32_t *)(shared_va + (glb_in_va  - CSF_MCU_SHARED_VA));
++	volatile uint32_t *glb_out = (volatile uint32_t *)(shared_va + (glb_out_va - CSF_MCU_SHARED_VA));
++
++	/* 8. Global handshake: enable shader cores + timers + GLB_PING */
++	uint32_t sh_pres = g_rd32(mali, MALI_SHADER_PRESENT_LO);
++	glb_in[1] = 0xffffffffu;                  /* ack_irq_mask */
++	glb_in[4] = 0x100000u;                    /* progress_timer */
++	glb_in[5] = 10000u;                       /* poweroff_timer */
++	*(volatile uint64_t *)(glb_in + 6) = (uint64_t)sh_pres; /* core_en_mask (+0x18) */
++	uint32_t glb_mask = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 8); /* PROG|ALLOC|PWROFF|PING */
++	uint32_t glb_req = glb_in[0] ^ glb_mask;
++	glb_in[0] = glb_req;
++	gpu_dcache_clean(shared_va, shared_size);
++	g_wr32(doorbells, 0x00000u, 1u);          /* CSF_DOORBELL(0) = GLB */
++
++	uint32_t glb_ack = 0;
++	for (int i = 0; i < 500; i++) {
++		gpu_dcache_flush(shared_va, shared_size);
++		glb_ack = glb_out[0];
++		if (((glb_req ^ glb_ack) & glb_mask) == 0u) {
++			break;
++		}
++		gpu_msleep(1);
++	}
++	printf("ANSUZ GPU: GLB_PING+CFG req=%08x ack=%08x ok=%d\n",
++	    glb_req, glb_ack, ((glb_req ^ glb_ack) & glb_mask) == 0u ? 1 : 0);
++	if (((glb_req ^ glb_ack) & glb_mask) != 0u) {
++		return ETIMEDOUT;
++	}
++
++	/* 9. Map ringbuf_input (VA 0x04010000) + ringbuf_output (VA 0x04011000) into AS 0 (NC) */
++	if (ram_off + 2u * GPU_PAGE_SIZE > ram_bytes) {
++		return ENOMEM;
++	}
++	vm_offset_t rb_in_va  = ram_va + ram_off;
++	uint64_t    rb_in_pa  = ram_pa + ram_off;
++	ram_off += GPU_PAGE_SIZE;
++	vm_offset_t rb_out_va = ram_va + ram_off;
++	uint64_t    rb_out_pa = ram_pa + ram_off;
++	ram_off += GPU_PAGE_SIZE;
++
++	const uint32_t nc_rw_flags = CSF_IFACE_RD | CSF_IFACE_WR; /* CM=0 -> NC */
++	if (mali_pt_map_page(&pool, l0, 0x04010000ULL, rb_in_pa,  nc_rw_flags) != 0 ||
++	    mali_pt_map_page(&pool, l0, 0x04011000ULL, rb_out_pa, nc_rw_flags) != 0) {
++		printf("ANSUZ GPU: AS0 ringbuf iface map failed\n");
++		return ENOMEM;
++	}
++	gpu_dcache_clean(pt_va, (size_t)pool.used_pages * GPU_PAGE_SIZE);
++	g_wr32(mali, as0 + MALI_AS_LOCKADDR_LO, 47u);
++	g_wr32(mali, as0 + MALI_AS_LOCKADDR_HI, 0u);
++	mali_as_cmd(mali, 0, MALI_AS_CMD_LOCK);
++	mali_as_cmd(mali, 0, MALI_AS_CMD_FLUSH_PT);
++
++	/* 10. Create User VM in AS 1: ringbuf (VA 0x100000) + scratch/sync (VA 0x200000) */
++	vm_offset_t u_pt_va = 0, u_ram_va = 0;
++	if (kmem_alloc_contig(kernel_map, &u_pt_va, 32u * 1024u, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
++	    kmem_alloc_contig(kernel_map, &u_ram_va, 16u * 1024u, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return ENOMEM;
++	}
++	uint64_t u_pt_pa  = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)u_pt_va));
++	uint64_t u_ram_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)u_ram_va));
++
++	struct mali_pt_pool u_pool = {
++		.va = u_pt_va, .pa = u_pt_pa, .used_pages = 0, .max_pages = 8u
++	};
++	uint64_t *u_l0 = NULL;
++	uint64_t  u_l0_pa = 0;
++	if (mali_pt_alloc_page(&u_pool, &u_l0, &u_l0_pa) != 0 ||
++	    mali_pt_map_page(&u_pool, u_l0, 0x100000ULL, u_ram_pa,                 nc_rw_flags) != 0 ||
++	    mali_pt_map_page(&u_pool, u_l0, 0x200000ULL, u_ram_pa + GPU_PAGE_SIZE, nc_rw_flags) != 0) {
++		printf("ANSUZ GPU: AS1 map failed\n");
++		return ENOMEM;
++	}
++	gpu_dcache_clean(u_pt_va, (size_t)u_pool.used_pages * GPU_PAGE_SIZE);
++
++	uint32_t as1 = MALI_AS_BASE(1);
++	g_wr32(mali, as1 + MALI_AS_LOCKADDR_LO, 47u);
++	g_wr32(mali, as1 + MALI_AS_LOCKADDR_HI, 0u);
++	mali_as_cmd(mali, 1, MALI_AS_CMD_LOCK);
++	mali_as_cmd(mali, 1, MALI_AS_CMD_FLUSH_MEM);
++	g_wr32(mali, as1 + MALI_AS_TRANSTAB_LO, (uint32_t)u_l0_pa);
++	g_wr32(mali, as1 + MALI_AS_TRANSTAB_HI, (uint32_t)(u_l0_pa >> 32));
++	g_wr32(mali, as1 + MALI_AS_MEMATTR_LO, MALI_MEMATTR_LO);
++	g_wr32(mali, as1 + MALI_AS_MEMATTR_HI, MALI_MEMATTR_HI);
++	g_wr32(mali, as1 + MALI_AS_TRANSCFG_LO,
++	    MALI_TRANSCFG_AARCH64_4K | MALI_TRANSCFG_INA(55u - 48u) |
++	    MALI_TRANSCFG_PTW_WB | MALI_TRANSCFG_PTW_RA);
++	g_wr32(mali, as1 + MALI_AS_TRANSCFG_HI, 0u);
++	mali_as_cmd(mali, 1, MALI_AS_CMD_UPDATE);
++
++	/* 11. Write 8 Mali CSF 64-bit instructions (64B cacheline) into ringbuf (VA 0x100000) */
++	uint64_t *rb = (uint64_t *)u_ram_va;
++	rb[0] = (1ull << 56) | (0ull << 48) | 0x200000ull;                /* MOV48 r0:r1, 0x200000 */
++	rb[1] = (1ull << 56) | (2ull << 48) | 0x1337C0DE42ull;            /* MOV48 r2:r3, 0x1337C0DE42 */
++	rb[2] = (51ull << 56) | (0ull << 40) | (2ull << 32) | 1ull;       /* SYNC_ADD64.sys r0:r1, r2:r3 */
++	rb[3] = (1ull << 56) | (0ull << 48) | 0x200008ull;                /* MOV48 r0:r1, 0x200008 */
++	rb[4] = (40ull << 56) | (0ull << 40) | (0ull << 32);              /* STORE_STATE timer */
++	rb[5] = (1ull << 56) | (0ull << 48) | 0x200010ull;                /* MOV48 r0:r1, 0x200010 */
++	rb[6] = (40ull << 56) | (0ull << 40) | (1ull << 32);              /* STORE_STATE cycles */
++	rb[7] = (47ull << 56);                                            /* ERROR_BARRIER */
++	gpu_dcache_clean(u_ram_va, 2u * GPU_PAGE_SIZE);
++
++	/* 12. Program CSG 0 + CS 0 and start the Command Stream Group */
++	volatile uint32_t *csg0_ctrl = (volatile uint32_t *)(shared_va + 0x1000u);
++	uint32_t csg0_in_va  = csg0_ctrl[1];
++	uint32_t csg0_out_va = csg0_ctrl[2];
++	volatile uint32_t *cs0_ctrl  = (volatile uint32_t *)(shared_va + 0x1040u);
++	uint32_t cs0_in_va   = cs0_ctrl[1];
++	uint32_t cs0_out_va  = cs0_ctrl[2];
++	printf("ANSUZ GPU: CSG0 in=%08x out=%08x streams=%u | CS0 feat=%08x in=%08x out=%08x\n",
++	    csg0_in_va, csg0_out_va, csg0_ctrl[5], cs0_ctrl[0], cs0_in_va, cs0_out_va);
++
++	volatile uint32_t *csg0_in  = (volatile uint32_t *)(shared_va + (csg0_in_va  - CSF_MCU_SHARED_VA));
++	volatile uint32_t *csg0_out = (volatile uint32_t *)(shared_va + (csg0_out_va - CSF_MCU_SHARED_VA));
++	volatile uint32_t *cs0_in   = (volatile uint32_t *)(shared_va + (cs0_in_va   - CSF_MCU_SHARED_VA));
++	volatile uint32_t *cs0_out  = (volatile uint32_t *)(shared_va + (cs0_out_va  - CSF_MCU_SHARED_VA));
++
++	/* Program CS 0 */
++	*(volatile uint64_t *)(cs0_in + 4)  = 0x100000ULL;    /* ringbuf_base (+0x10) */
++	cs0_in[6]                           = GPU_PAGE_SIZE;  /* ringbuf_size (+0x18) */
++	*(volatile uint64_t *)(cs0_in + 12) = 0x04010000ULL;  /* ringbuf_input (+0x30) */
++	*(volatile uint64_t *)(cs0_in + 14) = 0x04011000ULL;  /* ringbuf_output (+0x38) */
++	cs0_in[1]                           = (1u << 0) | (1u << 8); /* priority=1 | doorbell=1 */
++	cs0_in[3]                           = 0xffffffffu;    /* ack_irq_mask */
++	cs0_in[0]                           = 1u;             /* CS_STATE_START */
++
++	/* Program CSG 0 bound to AS 1 */
++	*(volatile uint64_t *)(csg0_in + 8)  = (uint64_t)sh_pres; /* allow_compute (+0x20) */
++	*(volatile uint64_t *)(csg0_in + 10) = (uint64_t)sh_pres; /* allow_fragment (+0x28) */
++	csg0_in[12]                          = 1u;            /* allow_other (+0x30) */
++	csg0_in[13]                          = (2u << 0) | (2u << 8) | (1u << 16) | (1u << 28); /* ep_req */
++	csg0_in[20]                          = 1u;            /* config = AS 1 (+0x50) */
++	csg0_in[1]                           = 0xffffffffu;   /* ack_irq_mask */
++	csg0_in[2]                           ^= 1u;           /* doorbell_req for CS 0 */
++	csg0_in[0]                           = 1u;            /* CSG_STATE_START */
++
++	/* Ring GLB doorbell for CSG 0 */
++	glb_in[2] ^= 1u;                                      /* doorbell_req for CSG 0 */
++	gpu_dcache_clean(shared_va, shared_size);
++	g_wr32(doorbells, 0x00000u, 1u);                      /* CSF_DOORBELL(0) */
++
++	uint32_t csg0_ack = 0, cs0_ack = 0;
++	for (int i = 0; i < 500; i++) {
++		gpu_dcache_flush(shared_va, shared_size);
++		csg0_ack = csg0_out[0];
++		cs0_ack  = cs0_out[0];
++		if ((csg0_ack & 7u) == 1u && (cs0_ack & 7u) == 1u) {
++			break;
++		}
++		gpu_msleep(1);
++	}
++	printf("ANSUZ GPU: CSG0/CS0 START: csg_ack=%08x cs_ack=%08x\n", csg0_ack, cs0_ack);
++
++	/* 13. Submit the 64-byte command stream and ring CSF_DOORBELL(1)! */
++	volatile uint64_t *rb_in_ptr  = (volatile uint64_t *)rb_in_va;
++	volatile uint64_t *rb_out_ptr = (volatile uint64_t *)rb_out_va;
++	rb_in_ptr[0] = 64ull; /* insert = 64 */
++	rb_in_ptr[1] = 0ull;  /* extract = 0 */
++	gpu_dcache_clean(rb_in_va, GPU_PAGE_SIZE);
++	g_wr32(doorbells, 0x10000u, 1u);                      /* CSF_DOORBELL(1) */
++
++	uint64_t extract = 0;
++	for (int i = 0; i < 500; i++) {
++		gpu_dcache_flush(rb_out_va, GPU_PAGE_SIZE);
++		extract = rb_out_ptr[0];
++		if (extract >= 64ull) {
++			break;
++		}
++		gpu_msleep(1);
++	}
++	gpu_dcache_flush(u_ram_va + GPU_PAGE_SIZE, GPU_PAGE_SIZE);
++	gpu_dcache_flush(shared_va, shared_size);
++	volatile uint64_t *scratch = (volatile uint64_t *)(u_ram_va + GPU_PAGE_SIZE);
++	uint32_t as1_fsts = g_rd32(mali, as1 + MALI_AS_FAULTSTATUS);
++	uint64_t as1_faddr = (uint64_t)g_rd32(mali, as1 + MALI_AS_FAULTADDR_LO) |
++	    ((uint64_t)g_rd32(mali, as1 + MALI_AS_FAULTADDR_HI) << 32);
++	printf("ANSUZ GPU: CSF JOB DONE: extract=%llu sync=0x%llx timer=0x%llx cycles=0x%llx\n",
++	    extract, scratch[0], scratch[1], scratch[2]);
++	printf("ANSUZ GPU: CS0 fault=%08x fatal=%08x AS1_FAULT=%08x @ 0x%llx SHADER_RDY=%08x\n",
++	    cs0_out[32], cs0_out[33], as1_fsts, as1_faddr, g_rd32(mali, 0x0140u));
++	return (scratch[0] == 0x1337C0DE42ull) ? 0 : EIO;
 +}
 +
 +int
