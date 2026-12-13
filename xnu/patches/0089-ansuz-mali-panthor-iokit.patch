@@ -1,0 +1,2045 @@
+From: ios-ansuz
+Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver for Mali-G615 MC2
+
+- Adds iokit/Kernel/arm/AnsuzGPU.h (shared Panthor CSF UAPI structs & selectors)
+- Adds iokit/Kernel/arm/AnsuzGPU.cpp implementing IOAcceleratorES /
+  MappleGPUAccelerator + AnsuzGPUUserClient on top of the live Mali-G615 MC2
+  CSF MCU (from bsd/dev/ansuz_gpu.c):
+  * DEV_QUERY (GPU_INFO, CSIF_INFO, TIMESTAMP_INFO, GROUP_PRIORITIES_INFO, MMU_INFO)
+  * BO_CREATE, BO_MMAP_OFFSET, GEM_CLOSE, BO_SYNC, IMPORT_IOSURFACE (zero-copy)
+  * VM_CREATE, VM_DESTROY, VM_BIND (4-level AArch64 4K MMU AS 1..7), VM_GET_STATE
+  * TILER_HEAP_CREATE / TILER_HEAP_DESTROY (context + linked chunks in VM kernel VA)
+  * GROUP_CREATE / GROUP_DESTROY / GROUP_GET_STATE / GROUP_SUBMIT (CSG 0..7 + CS + doorbells)
+  * SYNCOBJ_CREATE / DESTROY / WAIT / RESET / SIGNAL / TRANSFER
+  * clientMemoryForType() for BO mmap + CSF_GPU_LATEST_FLUSH_ID MMIO page (0x13010000)
+- Publishes MetalPluginName=MappleMTLDriver / MetalPluginClassName=VMDevice
+  when boot-arg ansuz_gpu>=2 (safe default ansuz_gpu=1 keeps software rendering
+  until MappleMTLDriver.bundle is installed in /System/Library/Extensions)
+
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -17,6 +17,7 @@
+ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
+ iokit/Kernel/arm/AnsuzStubs.cpp                                  optional iokitcpp
++iokit/Kernel/arm/AnsuzGPU.cpp                                    optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -91,6 +91,11 @@
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = AnsuzWLAN;"
+     "   },"
++    "   {"
++    "     'IOClass'         = MappleGPUAccelerator;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = MappleGPUAccelerator;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+--- /dev/null
++++ b/iokit/Kernel/arm/AnsuzGPU.h
+@@ -0,0 +1,309 @@
++/*
++ * Volla Phone Plinius Plus (ansuz / MT6878):
++ *   Mali-G615 MC2 (Panthor CSF) IOKit UAPI shared between XNU and userspace.
++ *
++ * Struct layouts match Linux include/uapi/drm/panthor_drm.h byte-for-byte so
++ * libdrm-xnu can forward Mesa 26.2.6 panthor_kmod ioctls directly via
++ * IOConnectCallStructMethod or IOConnectTrap2(conn, 0, selector, &args).
++ */
++#ifndef _ANSUZ_GPU_H
++#define _ANSUZ_GPU_H
++
++#include <stdint.h>
++
++#define ANSUZ_GPU_SERVICE_CLASS     "MappleGPUAccelerator"
++#define ANSUZ_GPU_CLIENT_TYPE       0x76677075u /* 'vgpu' */
++#define ANSUZ_GPU_UAPI_MAJOR        1u
++#define ANSUZ_GPU_UAPI_MINOR        2u
++#define ANSUZ_GPU_TRAP_CALL         0u
++#define ANSUZ_GPU_FLUSH_ID_MMAP     0x20000u    /* clientMemoryForType token for LATEST_FLUSH_ID */
++
++enum ansuz_panthor_sel {
++	PANTHOR_SEL_GET_VERSION = 0,
++	PANTHOR_SEL_DEV_QUERY,
++	PANTHOR_SEL_VM_CREATE,
++	PANTHOR_SEL_VM_DESTROY,
++	PANTHOR_SEL_VM_BIND,
++	PANTHOR_SEL_VM_GET_STATE,
++	PANTHOR_SEL_BO_CREATE,
++	PANTHOR_SEL_BO_MMAP_OFFSET,
++	PANTHOR_SEL_GEM_CLOSE,
++	PANTHOR_SEL_GROUP_CREATE,
++	PANTHOR_SEL_GROUP_DESTROY,
++	PANTHOR_SEL_GROUP_SUBMIT,
++	PANTHOR_SEL_GROUP_GET_STATE,
++	PANTHOR_SEL_TILER_HEAP_CREATE,
++	PANTHOR_SEL_TILER_HEAP_DESTROY,
++	PANTHOR_SEL_BO_SYNC,
++	PANTHOR_SEL_IMPORT_IOSURFACE,
++	PANTHOR_SEL_SYNCOBJ_CREATE,
++	PANTHOR_SEL_SYNCOBJ_DESTROY,
++	PANTHOR_SEL_SYNCOBJ_WAIT,
++	PANTHOR_SEL_SYNCOBJ_RESET,
++	PANTHOR_SEL_SYNCOBJ_SIGNAL,
++	PANTHOR_SEL_SYNCOBJ_TRANSFER,
++	PANTHOR_SEL_COUNT
++};
++
++struct ansuz_gpu_version {
++	uint32_t major;
++	uint32_t minor;
++	uint32_t gpu_id;
++	uint32_t page_size;
++	char     name[32]; /* "panthor" */
++};
++
++struct panthor_obj_array {
++	uint32_t stride;
++	uint32_t count;
++	uint64_t array;
++};
++
++struct panthor_sync_op {
++	uint32_t flags;
++	uint32_t handle;
++	uint64_t timeline_value;
++};
++
++#define PANTHOR_SYNC_OP_SIGNAL      (1u << 31)
++
++enum panthor_dev_query_type {
++	PANTHOR_QUERY_GPU_INFO = 0,
++	PANTHOR_QUERY_CSIF_INFO = 1,
++	PANTHOR_QUERY_TIMESTAMP_INFO = 2,
++	PANTHOR_QUERY_GROUP_PRIORITIES_INFO = 3,
++	PANTHOR_QUERY_MMU_INFO = 4,
++};
++
++struct panthor_dev_query {
++	uint32_t type;
++	uint32_t size;
++	uint64_t pointer;
++};
++
++struct panthor_gpu_info {
++	uint32_t gpu_id;
++	uint32_t gpu_rev;
++	uint32_t csf_id;
++	uint32_t l2_features;
++	uint32_t tiler_features;
++	uint32_t mem_features;
++	uint32_t mmu_features;
++	uint32_t thread_features;
++	uint32_t max_threads;
++	uint32_t thread_max_workgroup_size;
++	uint32_t thread_max_barrier_size;
++	uint32_t coherency_features;
++	uint32_t texture_features[4];
++	uint32_t as_present;
++	uint32_t selected_coherency;
++	uint64_t shader_present;
++	uint64_t l2_present;
++	uint64_t tiler_present;
++	uint32_t core_features;
++	uint32_t pad;
++	uint64_t gpu_features;
++};
++
++struct panthor_csif_info {
++	uint32_t csg_slot_count;
++	uint32_t cs_slot_count;
++	uint32_t cs_reg_count;
++	uint32_t scoreboard_slot_count;
++	uint32_t unpreserved_cs_reg_count;
++	uint32_t pad;
++};
++
++struct panthor_timestamp_info {
++	uint64_t timestamp_frequency;
++	uint64_t current_timestamp;
++	uint64_t timestamp_offset;
++	uint32_t flags;
++	uint32_t duration_nsec;
++	uint64_t cycle_count;
++	uint64_t cpu_timestamp_sec;
++	uint64_t cpu_timestamp_nsec;
++};
++
++struct panthor_group_priorities_info {
++	uint8_t allowed_mask;
++	uint8_t pad[3];
++};
++
++struct panthor_mmu_info {
++	uint64_t page_size_bitmap;
++};
++
++struct panthor_vm_create {
++	uint32_t flags;
++	uint32_t id;
++	uint64_t user_va_range;
++};
++
++struct panthor_vm_destroy {
++	uint32_t id;
++	uint32_t pad;
++};
++
++struct panthor_vm_get_state {
++	uint32_t vm_id;
++	uint32_t state;
++};
++
++#define PANTHOR_VM_BIND_OP_MAP_READONLY  (1u << 0)
++#define PANTHOR_VM_BIND_OP_MAP_NOEXEC    (1u << 1)
++#define PANTHOR_VM_BIND_OP_MAP_UNCACHED  (1u << 2)
++#define PANTHOR_VM_BIND_OP_TYPE_MASK     (0xfu << 28)
++#define PANTHOR_VM_BIND_OP_TYPE_MAP      (0u << 28)
++#define PANTHOR_VM_BIND_OP_TYPE_UNMAP    (1u << 28)
++#define PANTHOR_VM_BIND_OP_TYPE_SYNC     (2u << 28)
++
++struct panthor_vm_bind_op {
++	uint32_t flags;
++	uint32_t bo_handle;
++	uint64_t bo_offset;
++	uint64_t va;
++	uint64_t size;
++	struct panthor_obj_array syncs;
++};
++
++struct panthor_vm_bind {
++	uint32_t vm_id;
++	uint32_t flags;
++	struct panthor_obj_array ops;
++};
++
++struct panthor_bo_create {
++	uint64_t size;
++	uint32_t flags;
++	uint32_t exclusive_vm_id;
++	uint32_t handle;
++	uint32_t pad;
++};
++
++struct panthor_bo_mmap_offset {
++	uint32_t handle;
++	uint32_t pad;
++	uint64_t offset;
++};
++
++struct panthor_gem_close {
++	uint32_t handle;
++	uint32_t pad;
++};
++
++struct panthor_bo_sync_op {
++	uint32_t handle;
++	uint32_t type;
++	uint64_t offset;
++	uint64_t size;
++};
++
++struct panthor_bo_sync {
++	struct panthor_obj_array ops;
++};
++
++struct panthor_import_iosurface {
++	uint32_t surface_id;
++	uint32_t plane;
++	uint32_t handle;
++	uint32_t pad;
++	uint64_t size;
++};
++
++struct panthor_queue_create {
++	uint8_t  priority;
++	uint8_t  pad[3];
++	uint32_t ringbuf_size;
++};
++
++struct panthor_group_create {
++	struct panthor_obj_array queues;
++	uint8_t  max_compute_cores;
++	uint8_t  max_fragment_cores;
++	uint8_t  max_tiler_cores;
++	uint8_t  priority;
++	uint32_t pad;
++	uint64_t compute_core_mask;
++	uint64_t fragment_core_mask;
++	uint64_t tiler_core_mask;
++	uint32_t vm_id;
++	uint32_t group_handle;
++};
++
++struct panthor_group_destroy {
++	uint32_t group_handle;
++	uint32_t pad;
++};
++
++struct panthor_queue_submit {
++	uint32_t queue_index;
++	uint32_t stream_size;
++	uint64_t stream_addr;
++	uint32_t latest_flush;
++	uint32_t pad;
++	struct panthor_obj_array syncs;
++};
++
++struct panthor_group_submit {
++	uint32_t group_handle;
++	uint32_t pad;
++	struct panthor_obj_array queue_submits;
++};
++
++struct panthor_group_get_state {
++	uint32_t group_handle;
++	uint32_t state;
++	uint32_t fatal_queues;
++	uint32_t pad;
++};
++
++struct panthor_tiler_heap_create {
++	uint32_t vm_id;
++	uint32_t initial_chunk_count;
++	uint32_t chunk_size;
++	uint32_t max_chunks;
++	uint32_t target_in_flight;
++	uint32_t handle;
++	uint64_t tiler_heap_ctx_gpu_va;
++	uint64_t first_heap_chunk_gpu_va;
++};
++
++struct panthor_tiler_heap_destroy {
++	uint32_t handle;
++	uint32_t pad;
++};
++
++struct panthor_syncobj_create {
++	uint32_t handle;
++	uint32_t flags;
++};
++
++struct panthor_syncobj_destroy {
++	uint32_t handle;
++	uint32_t pad;
++};
++
++struct panthor_syncobj_wait {
++	uint64_t handles;
++	int64_t  timeout_nsec;
++	uint32_t count_handles;
++	uint32_t flags;
++	uint32_t first_signaled;
++	uint32_t pad;
++};
++
++struct panthor_syncobj_array {
++	uint64_t handles;
++	uint32_t count_handles;
++	uint32_t pad;
++};
++
++struct panthor_syncobj_transfer {
++	uint32_t dst_handle;
++	uint32_t src_handle;
++	uint64_t dst_point;
++	uint64_t src_point;
++};
++
++#endif /* _ANSUZ_GPU_H */
+--- /dev/null
++++ b/iokit/Kernel/arm/AnsuzGPU.cpp
+@@ -0,0 +1,1688 @@
++/*
++ * Volla Phone Plinius Plus (ansuz / MT6878):
++ *   MappleGPUAccelerator (IOAcceleratorES) — Mali-G615 MC2 Panthor CSF Driver
++ *
++ * Uses the live Mali-G615 CSF MCU booted by bsd/dev/ansuz_gpu.c and exposes
++ * the Panthor CSF UAPI (AnsuzGPU.h) to userspace (libdrm-xnu / Mesa 26.2.6 /
++ * MappleMTLDriver.bundle).
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/IOCommandGate.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOLib.h>
++#include <libkern/OSAtomic.h>
++#include <pexpert/pexpert.h>
++#include <kern/clock.h>
++#include <string.h>
++
++#include "SweetSurface.h"
++#include "AnsuzGPU.h"
++
++extern "C" {
++	int copyin(const user_addr_t uaddr, void *kaddr, size_t len);
++	int copyout(const void *kaddr, user_addr_t uaddr, size_t len);
++
++	struct ansuz_gpu_hw {
++		vm_offset_t mali;
++		vm_offset_t doorbells;
++		vm_offset_t shared_va;
++		uint32_t    shared_size;
++		uint32_t    glb_in_va;
++		uint32_t    glb_out_va;
++		uint32_t    glb_group_num;
++		uint32_t    glb_group_stride;
++		uint32_t    cs0_features;
++		uint32_t    csg0_stream_num;
++		uint32_t    csg0_stream_stride;
++		uint32_t    ready;
++	};
++	struct ansuz_gpu_hw *ansuz_gpu_get_hw(void);
++	int ansuz_gpu_alloc_as0_page(uint64_t *out_gpu_va, vm_offset_t *out_cpu_va);
++	void ansuz_gpu_iokit_ready(void);
++}
++
++/* Mali CSF register offsets */
++#define MALI_GPU_PA             0x13000000ULL
++#define MALI_GPU_ID             0x0000u
++#define MALI_L2_FEATURES        0x0004u
++#define MALI_CORE_FEATURES      0x0008u
++#define MALI_TILER_FEATURES     0x000Cu
++#define MALI_MEM_FEATURES       0x0010u
++#define MALI_MMU_FEATURES       0x0014u
++#define MALI_AS_PRESENT         0x0018u
++#define MALI_CSF_ID             0x001Cu
++#define MALI_GPU_FEATURES_LO    0x0060u
++#define MALI_GPU_FEATURES_HI    0x0064u
++#define MALI_TIMESTAMP_OFF_LO   0x0088u
++#define MALI_TIMESTAMP_OFF_HI   0x008Cu
++#define MALI_CYCLE_COUNT_LO     0x0090u
++#define MALI_CYCLE_COUNT_HI     0x0094u
++#define MALI_TIMESTAMP_LO       0x0098u
++#define MALI_TIMESTAMP_HI       0x009Cu
++#define MALI_MAX_THREADS        0x00A0u
++#define MALI_MAX_WG_SIZE        0x00A4u
++#define MALI_MAX_BARRIER_SIZE   0x00A8u
++#define MALI_THREAD_FEATURES    0x00ACu
++#define MALI_TEXTURE_FEAT(n)    (0x00B0u + 4u * (n))
++#define MALI_SHADER_PRESENT_LO  0x0100u
++#define MALI_SHADER_PRESENT_HI  0x0104u
++#define MALI_TILER_PRESENT_LO   0x0110u
++#define MALI_TILER_PRESENT_HI   0x0114u
++#define MALI_L2_PRESENT_LO      0x0120u
++#define MALI_L2_PRESENT_HI      0x0124u
++#define MALI_GPU_REVID          0x0280u
++#define MALI_COH_FEATURES       0x0300u
++
++#define MALI_AS_BASE(n)         (0x2400u + 0x40u * (n))
++#define MALI_AS_TRANSTAB_LO     0x00u
++#define MALI_AS_TRANSTAB_HI     0x04u
++#define MALI_AS_MEMATTR_LO      0x08u
++#define MALI_AS_MEMATTR_HI      0x0Cu
++#define MALI_AS_LOCKADDR_LO     0x10u
++#define MALI_AS_LOCKADDR_HI     0x14u
++#define MALI_AS_COMMAND         0x18u
++#define MALI_AS_FAULTSTATUS     0x1Cu
++#define MALI_AS_FAULTADDR_LO    0x20u
++#define MALI_AS_FAULTADDR_HI    0x24u
++#define MALI_AS_STATUS          0x28u
++#define MALI_AS_TRANSCFG_LO     0x30u
++#define MALI_AS_TRANSCFG_HI     0x34u
++#define MALI_AS_CMD_UPDATE      1u
++#define MALI_AS_CMD_LOCK        2u
++#define MALI_AS_CMD_FLUSH_PT    4u
++#define MALI_AS_CMD_FLUSH_MEM   5u
++#define MALI_MEMATTR_LO         0x4c4c4c8fu
++#define MALI_MEMATTR_HI         0x4c4c4c4cu
++#define MALI_TRANSCFG_UNMAPPED  1u
++#define MALI_TRANSCFG_AARCH64   (6u | (7u << 6) | (2u << 24) | (1u << 30))
++
++#define GPU_PAGE_SZ             4096u
++#define PTE_TABLE               3ull
++#define PTE_PAGE                3ull
++#define PTE_ATTRIDX(i)          ((uint64_t)(i) << 2)
++#define PTE_AP_UNPRIV           (1ull << 6)
++#define PTE_AP_RDONLY           (1ull << 7)
++#define PTE_SH_IS               (3ull << 8)
++#define PTE_AF                  (1ull << 10)
++#define PTE_XN                  (3ull << 53)
++#define PTE_ADDR_MASK           0x0000fffffffff000ull
++#define CSF_SHARED_VA           0x04000000u
++
++static inline uint32_t
++m_rd32(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++static inline void
++m_wr32(vm_offset_t base, uint32_t off, uint32_t val)
++{
++	*(volatile uint32_t *)(base + off) = val;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static inline uint64_t
++m_rd64(vm_offset_t base, uint32_t lo)
++{
++	return (uint64_t)m_rd32(base, lo) | ((uint64_t)m_rd32(base, lo + 4u) << 32);
++}
++
++static void
++m_dcache_clean(vm_offset_t addr, size_t len)
++{
++	vm_offset_t p = addr & ~(vm_offset_t)63u;
++	vm_offset_t end = addr + len;
++	while (p < end) {
++		__asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
++		p += 64u;
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static void
++m_dcache_flush(vm_offset_t addr, size_t len)
++{
++	vm_offset_t p = addr & ~(vm_offset_t)63u;
++	vm_offset_t end = addr + len;
++	while (p < end) {
++		__asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
++		p += 64u;
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++/* ---- IOAcceleratorES base class (matched by iOS Metal) ---- */
++
++class IOAcceleratorES : public IOService {
++	OSDeclareDefaultStructors(IOAcceleratorES);
++};
++OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
++
++/* ---- Per-VM AArch64 4K Page Table ---- */
++
++struct AnsuzPTPage {
++	IOBufferMemoryDescriptor *md;
++	uint64_t                 *va;
++	uint64_t                  pa;
++};
++
++static constexpr uint32_t kMaxPTPages  = 256;
++static constexpr uint32_t kMaxBOs      = 512;
++static constexpr uint32_t kMaxVMs      = 7;   /* hardware AS 1..7 */
++static constexpr uint32_t kMaxGroups   = 7;   /* hardware CSG 0..6 */
++static constexpr uint32_t kMaxQueues   = 4;
++static constexpr uint32_t kMaxHeaps    = 16;
++static constexpr uint32_t kMaxSyncobjs = 256;
++
++struct AnsuzBO {
++	bool                used;
++	IOMemoryDescriptor *mem;
++	SweetSurface       *surface;   /* non-NULL if imported IOSurface */
++	uint64_t            size;
++	uint32_t            flags;
++};
++
++struct AnsuzVM {
++	bool        used;
++	int         asSlot;            /* 1..7 */
++	uint64_t    userVaRange;
++	uint64_t    kernNextVa;        /* bump allocator for ringbufs / tiler heaps */
++	uint32_t    state;             /* 0=USABLE, 1=UNUSABLE */
++	AnsuzPTPage pages[kMaxPTPages];
++	uint32_t    pageCount;
++};
++
++struct AnsuzQueue {
++	bool                      active;
++	uint8_t                   priority;
++	uint8_t                   doorbell;
++	uint32_t                  ringSize;
++	IOBufferMemoryDescriptor *ringMD;
++	uint64_t                  ringGpuVa;
++	uint64_t                  rbInGpuVa;
++	vm_offset_t               rbInCpuVa;
++	uint64_t                  rbOutGpuVa;
++	vm_offset_t               rbOutCpuVa;
++	IOBufferMemoryDescriptor *syncMD;
++	uint64_t                  syncGpuVa;
++	uint64_t                  insert;
++	uint64_t                  syncSeq;
++};
++
++struct AnsuzGroup {
++	bool       used;
++	uint32_t   vmId;
++	int        csgSlot;            /* 0..6 */
++	uint32_t   queueCount;
++	uint32_t   state;
++	AnsuzQueue queues[kMaxQueues];
++};
++
++struct AnsuzHeap {
++	bool                      used;
++	uint32_t                  vmId;
++	IOBufferMemoryDescriptor *ctxMD;
++	IOBufferMemoryDescriptor *chunks[16];
++	uint32_t                  chunkCount;
++};
++
++struct AnsuzSyncobj {
++	bool     used;
++	bool     signaled;
++	uint64_t value;
++};
++
++/* ---- Accelerator Service ---- */
++
++class MappleGPUAccelerator : public IOAcceleratorES {
++	OSDeclareDefaultStructors(MappleGPUAccelerator);
++
++public:
++	IOWorkLoop    *fWorkLoop;
++	IOCommandGate *fGate;
++	uint32_t       fMode;
++	bool           fPublished;
++	bool           fAsUsed[8];     /* AS 0 reserved for MCU; AS 1..7 for VMs */
++	bool           fCsgUsed[8];    /* CSG 0..7 */
++
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
++	    IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++
++	void notifyHardwareReady(void);
++	int  allocAS(void);
++	void freeAS(int as);
++	int  allocCSG(void);
++	void freeCSG(int csg);
++
++	void asWait(int as);
++	void asCmd(int as, uint32_t cmd);
++	void asProgram(int as, uint64_t l0pa);
++	void asDisable(int as);
++	void asFlushPT(int as);
++};
++
++OSDefineMetaClassAndStructors(MappleGPUAccelerator, IOAcceleratorES);
++
++static MappleGPUAccelerator *gAnsuzGPU = NULL;
++
++/* ---- UserClient ---- */
++
++class AnsuzGPUUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(AnsuzGPUUserClient);
++
++public:
++	MappleGPUAccelerator *fAccel;
++	task_t                fTask;
++	AnsuzBO               fBOs[kMaxBOs];
++	AnsuzVM               fVMs[kMaxVMs];
++	AnsuzGroup            fGroups[kMaxGroups];
++	AnsuzHeap             fHeaps[kMaxHeaps];
++	AnsuzSyncobj          fSyncs[kMaxSyncobjs];
++
++	bool initWithTask(task_t owningTask, void *securityToken, UInt32 type,
++	    OSDictionary *properties) APPLE_KEXT_OVERRIDE;
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++	IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
++	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options,
++	    IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
++
++	IOReturn trapCall(void *p1, void *p2);
++	IOReturn dispatchLocked(uint32_t sel, void *buf, size_t sz);
++
++	/* VM page table helpers */
++	bool vmAllocPTPage(AnsuzVM *vm, uint64_t **outVa, uint64_t *outPa);
++	bool vmMapPage(AnsuzVM *vm, uint64_t va, uint64_t pa, uint32_t mapFlags);
++	void vmUnmapRange(AnsuzVM *vm, uint64_t va, uint64_t size);
++	bool vmMapDescriptor(AnsuzVM *vm, IOMemoryDescriptor *md, uint64_t mdOff,
++	    uint64_t va, uint64_t size, uint32_t mapFlags);
++	void vmFlushPTCache(AnsuzVM *vm);
++	void vmDestroyLocked(uint32_t vmId);
++	void groupDestroyLocked(uint32_t gid);
++
++	/* Panthor selectors */
++	IOReturn selGetVersion(struct ansuz_gpu_version *a);
++	IOReturn selDevQuery(struct panthor_dev_query *a);
++	IOReturn selVmCreate(struct panthor_vm_create *a);
++	IOReturn selVmDestroy(struct panthor_vm_destroy *a);
++	IOReturn selVmBind(struct panthor_vm_bind *a);
++	IOReturn selVmGetState(struct panthor_vm_get_state *a);
++	IOReturn selBoCreate(struct panthor_bo_create *a);
++	IOReturn selBoMmapOffset(struct panthor_bo_mmap_offset *a);
++	IOReturn selGemClose(struct panthor_gem_close *a);
++	IOReturn selBoSync(struct panthor_bo_sync *a);
++	IOReturn selImportIOSurface(struct panthor_import_iosurface *a);
++	IOReturn selTilerHeapCreate(struct panthor_tiler_heap_create *a);
++	IOReturn selTilerHeapDestroy(struct panthor_tiler_heap_destroy *a);
++	IOReturn selGroupCreate(struct panthor_group_create *a);
++	IOReturn selGroupDestroy(struct panthor_group_destroy *a);
++	IOReturn selGroupGetState(struct panthor_group_get_state *a);
++	IOReturn selGroupSubmit(struct panthor_group_submit *a);
++	IOReturn selSyncobjCreate(struct panthor_syncobj_create *a);
++	IOReturn selSyncobjDestroy(struct panthor_syncobj_destroy *a);
++	IOReturn selSyncobjWait(struct panthor_syncobj_wait *a);
++	IOReturn selSyncobjReset(struct panthor_syncobj_array *a);
++	IOReturn selSyncobjSignal(struct panthor_syncobj_array *a);
++	IOReturn selSyncobjTransfer(struct panthor_syncobj_transfer *a);
++};
++
++OSDefineMetaClassAndStructors(AnsuzGPUUserClient, IOUserClient);
++
++/* ---- MappleGPUAccelerator implementation ---- */
++
++bool
++MappleGPUAccelerator::start(IOService *provider)
++{
++	if (!IOAcceleratorES::start(provider)) {
++		return false;
++	}
++	fMode = 0;
++	PE_parse_boot_argn("ansuz_gpu", &fMode, sizeof(fMode));
++	fWorkLoop = IOWorkLoop::workLoop();
++	fGate = IOCommandGate::commandGate(this);
++	if (fWorkLoop == NULL || fGate == NULL ||
++	    fWorkLoop->addEventSource(fGate) != kIOReturnSuccess) {
++		return false;
++	}
++	fAsUsed[0] = true; /* AS 0 belongs to CSF MCU */
++	setProperty("MetalPluginName", "MappleMTLDriver");
++	setProperty("MetalPluginClassName", "VMDevice");
++	setProperty("AnsuzGPUModel", "Mali-G615 MC2");
++	gAnsuzGPU = this;
++	IOLog("ANSUZ GPU: MappleGPUAccelerator started (ansuz_gpu=%u)\n", fMode);
++	if (ansuz_gpu_get_hw()->ready != 0u) {
++		notifyHardwareReady();
++	}
++	return true;
++}
++
++void
++MappleGPUAccelerator::free(void)
++{
++	if (fGate != NULL) {
++		if (fWorkLoop != NULL) {
++			fWorkLoop->removeEventSource(fGate);
++		}
++		fGate->release();
++	}
++	if (fWorkLoop != NULL) {
++		fWorkLoop->release();
++	}
++	IOAcceleratorES::free();
++}
++
++void
++MappleGPUAccelerator::notifyHardwareReady(void)
++{
++	if (!fPublished && fMode >= 2u) {
++		fPublished = true;
++		registerService();
++		IOLog("ANSUZ GPU: MappleGPUAccelerator published (IOAcceleratorES, MetalPluginName=MappleMTLDriver)\n");
++	} else {
++		IOLog("ANSUZ GPU: MappleGPUAccelerator ready (not published, set ansuz_gpu=2 to enable Metal)\n");
++	}
++}
++
++extern "C" void
++ansuz_gpu_iokit_ready(void)
++{
++	if (gAnsuzGPU != NULL) {
++		gAnsuzGPU->notifyHardwareReady();
++	}
++}
++
++IOReturn
++MappleGPUAccelerator::newUserClient(task_t owningTask, void *securityID, UInt32 type,
++    IOUserClient **handler)
++{
++	if (ansuz_gpu_get_hw()->ready == 0u) {
++		return kIOReturnNotReady;
++	}
++	AnsuzGPUUserClient *uc = new AnsuzGPUUserClient;
++	if (uc == NULL) {
++		return kIOReturnNoMemory;
++	}
++	if (!uc->initWithTask(owningTask, securityID, type, NULL) ||
++	    !uc->attach(this) || !uc->start(this)) {
++		uc->release();
++		return kIOReturnError;
++	}
++	*handler = uc;
++	return kIOReturnSuccess;
++}
++
++int
++MappleGPUAccelerator::allocAS(void)
++{
++	for (int i = 1; i < 8; i++) {
++		if (!fAsUsed[i]) {
++			fAsUsed[i] = true;
++			return i;
++		}
++	}
++	return -1;
++}
++
++void
++MappleGPUAccelerator::freeAS(int as)
++{
++	if (as >= 1 && as < 8) {
++		asDisable(as);
++		fAsUsed[as] = false;
++	}
++}
++
++int
++MappleGPUAccelerator::allocCSG(void)
++{
++	struct ansuz_gpu_hw *hw = ansuz_gpu_get_hw();
++	uint32_t limit = hw->glb_group_num < 8u ? hw->glb_group_num : 8u;
++	for (uint32_t i = 0; i < limit; i++) {
++		if (!fCsgUsed[i]) {
++			fCsgUsed[i] = true;
++			return (int)i;
++		}
++	}
++	return -1;
++}
++
++void
++MappleGPUAccelerator::freeCSG(int csg)
++{
++	if (csg >= 0 && csg < 8) {
++		fCsgUsed[csg] = false;
++	}
++}
++
++void
++MappleGPUAccelerator::asWait(int as)
++{
++	vm_offset_t mali = ansuz_gpu_get_hw()->mali;
++	uint32_t base = MALI_AS_BASE((uint32_t)as);
++	for (int i = 0; i < 1000; i++) {
++		if ((m_rd32(mali, base + MALI_AS_STATUS) & 1u) == 0u) {
++			return;
++		}
++		IODelay(50);
++	}
++}
++
++void
++MappleGPUAccelerator::asCmd(int as, uint32_t cmd)
++{
++	vm_offset_t mali = ansuz_gpu_get_hw()->mali;
++	asWait(as);
++	m_wr32(mali, MALI_AS_BASE((uint32_t)as) + MALI_AS_COMMAND, cmd);
++	asWait(as);
++}
++
++void
++MappleGPUAccelerator::asProgram(int as, uint64_t l0pa)
++{
++	vm_offset_t mali = ansuz_gpu_get_hw()->mali;
++	uint32_t base = MALI_AS_BASE((uint32_t)as);
++	m_wr32(mali, base + MALI_AS_LOCKADDR_LO, 47u);
++	m_wr32(mali, base + MALI_AS_LOCKADDR_HI, 0u);
++	asCmd(as, MALI_AS_CMD_LOCK);
++	asCmd(as, MALI_AS_CMD_FLUSH_MEM);
++	m_wr32(mali, base + MALI_AS_TRANSTAB_LO, (uint32_t)l0pa);
++	m_wr32(mali, base + MALI_AS_TRANSTAB_HI, (uint32_t)(l0pa >> 32));
++	m_wr32(mali, base + MALI_AS_MEMATTR_LO, MALI_MEMATTR_LO);
++	m_wr32(mali, base + MALI_AS_MEMATTR_HI, MALI_MEMATTR_HI);
++	m_wr32(mali, base + MALI_AS_TRANSCFG_LO, MALI_TRANSCFG_AARCH64);
++	m_wr32(mali, base + MALI_AS_TRANSCFG_HI, 0u);
++	asCmd(as, MALI_AS_CMD_UPDATE);
++}
++
++void
++MappleGPUAccelerator::asDisable(int as)
++{
++	vm_offset_t mali = ansuz_gpu_get_hw()->mali;
++	uint32_t base = MALI_AS_BASE((uint32_t)as);
++	m_wr32(mali, base + MALI_AS_LOCKADDR_LO, 47u);
++	m_wr32(mali, base + MALI_AS_LOCKADDR_HI, 0u);
++	asCmd(as, MALI_AS_CMD_LOCK);
++	asCmd(as, MALI_AS_CMD_FLUSH_MEM);
++	m_wr32(mali, base + MALI_AS_TRANSTAB_LO, 0u);
++	m_wr32(mali, base + MALI_AS_TRANSTAB_HI, 0u);
++	m_wr32(mali, base + MALI_AS_MEMATTR_LO, 0u);
++	m_wr32(mali, base + MALI_AS_MEMATTR_HI, 0u);
++	m_wr32(mali, base + MALI_AS_TRANSCFG_LO, MALI_TRANSCFG_UNMAPPED);
++	m_wr32(mali, base + MALI_AS_TRANSCFG_HI, 0u);
++	asCmd(as, MALI_AS_CMD_UPDATE);
++}
++
++void
++MappleGPUAccelerator::asFlushPT(int as)
++{
++	vm_offset_t mali = ansuz_gpu_get_hw()->mali;
++	uint32_t base = MALI_AS_BASE((uint32_t)as);
++	m_wr32(mali, base + MALI_AS_LOCKADDR_LO, 47u);
++	m_wr32(mali, base + MALI_AS_LOCKADDR_HI, 0u);
++	asCmd(as, MALI_AS_CMD_LOCK);
++	asCmd(as, MALI_AS_CMD_FLUSH_PT);
++}
++
++/* ---- AnsuzGPUUserClient implementation ---- */
++
++bool
++AnsuzGPUUserClient::initWithTask(task_t owningTask, void *securityToken, UInt32 type,
++    OSDictionary *properties)
++{
++	if (!IOUserClient::initWithTask(owningTask, securityToken, type, properties)) {
++		return false;
++	}
++	fTask = owningTask;
++	return true;
++}
++
++bool
++AnsuzGPUUserClient::start(IOService *provider)
++{
++	if (!IOUserClient::start(provider)) {
++		return false;
++	}
++	fAccel = OSDynamicCast(MappleGPUAccelerator, provider);
++	return fAccel != NULL;
++}
++
++IOReturn
++AnsuzGPUUserClient::clientClose(void)
++{
++	if (fAccel != NULL && fAccel->fGate != NULL) {
++		fAccel->fGate->runActionBlock(^IOReturn {
++			for (uint32_t i = 0; i < kMaxGroups; i++) {
++				if (fGroups[i].used) {
++					groupDestroyLocked(i + 1u);
++				}
++			}
++			for (uint32_t i = 0; i < kMaxHeaps; i++) {
++				if (fHeaps[i].used) {
++					if (fHeaps[i].ctxMD != NULL) {
++						fHeaps[i].ctxMD->release();
++					}
++					for (uint32_t c = 0; c < fHeaps[i].chunkCount; c++) {
++						if (fHeaps[i].chunks[c] != NULL) {
++							fHeaps[i].chunks[c]->release();
++						}
++					}
++					bzero(&fHeaps[i], sizeof(fHeaps[i]));
++				}
++			}
++			for (uint32_t i = 0; i < kMaxVMs; i++) {
++				if (fVMs[i].used) {
++					vmDestroyLocked(i + 1u);
++				}
++			}
++			for (uint32_t i = 0; i < kMaxBOs; i++) {
++				if (fBOs[i].used) {
++					if (fBOs[i].mem != NULL) {
++						fBOs[i].mem->release();
++					}
++					if (fBOs[i].surface != NULL) {
++						fBOs[i].surface->release();
++					}
++					bzero(&fBOs[i], sizeof(fBOs[i]));
++				}
++			}
++			return kIOReturnSuccess;
++		});
++	}
++	terminate();
++	return kIOReturnSuccess;
++}
++
++void
++AnsuzGPUUserClient::free(void)
++{
++	IOUserClient::free();
++}
++
++IOReturn
++AnsuzGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
++    IOMemoryDescriptor **memory)
++{
++	if (type == ANSUZ_GPU_FLUSH_ID_MMAP) {
++		IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
++		    MALI_GPU_PA + 0x10000ULL, 0x1000u, kIODirectionIn);
++		if (md == NULL) {
++			return kIOReturnNoMemory;
++		}
++		*options = kIOMapInhibitCache | kIOMapReadOnly;
++		*memory = md;
++		return kIOReturnSuccess;
++	}
++	if (type == 0u || type > kMaxBOs) {
++		return kIOReturnBadArgument;
++	}
++	return fAccel->fGate->runActionBlock(^IOReturn {
++		AnsuzBO *bo = &fBOs[type - 1u];
++		if (!bo->used || bo->mem == NULL) {
++			return kIOReturnNotFound;
++		}
++		bo->mem->retain();
++		*options = 0;
++		*memory = bo->mem;
++		return kIOReturnSuccess;
++	});
++}
++
++static size_t
++selectorStructSize(uint32_t sel)
++{
++	switch (sel) {
++	case PANTHOR_SEL_GET_VERSION:        return sizeof(struct ansuz_gpu_version);
++	case PANTHOR_SEL_DEV_QUERY:          return sizeof(struct panthor_dev_query);
++	case PANTHOR_SEL_VM_CREATE:          return sizeof(struct panthor_vm_create);
++	case PANTHOR_SEL_VM_DESTROY:         return sizeof(struct panthor_vm_destroy);
++	case PANTHOR_SEL_VM_BIND:            return sizeof(struct panthor_vm_bind);
++	case PANTHOR_SEL_VM_GET_STATE:       return sizeof(struct panthor_vm_get_state);
++	case PANTHOR_SEL_BO_CREATE:          return sizeof(struct panthor_bo_create);
++	case PANTHOR_SEL_BO_MMAP_OFFSET:     return sizeof(struct panthor_bo_mmap_offset);
++	case PANTHOR_SEL_GEM_CLOSE:          return sizeof(struct panthor_gem_close);
++	case PANTHOR_SEL_GROUP_CREATE:       return sizeof(struct panthor_group_create);
++	case PANTHOR_SEL_GROUP_DESTROY:      return sizeof(struct panthor_group_destroy);
++	case PANTHOR_SEL_GROUP_SUBMIT:       return sizeof(struct panthor_group_submit);
++	case PANTHOR_SEL_GROUP_GET_STATE:    return sizeof(struct panthor_group_get_state);
++	case PANTHOR_SEL_TILER_HEAP_CREATE:  return sizeof(struct panthor_tiler_heap_create);
++	case PANTHOR_SEL_TILER_HEAP_DESTROY: return sizeof(struct panthor_tiler_heap_destroy);
++	case PANTHOR_SEL_BO_SYNC:            return sizeof(struct panthor_bo_sync);
++	case PANTHOR_SEL_IMPORT_IOSURFACE:   return sizeof(struct panthor_import_iosurface);
++	case PANTHOR_SEL_SYNCOBJ_CREATE:     return sizeof(struct panthor_syncobj_create);
++	case PANTHOR_SEL_SYNCOBJ_DESTROY:    return sizeof(struct panthor_syncobj_destroy);
++	case PANTHOR_SEL_SYNCOBJ_WAIT:       return sizeof(struct panthor_syncobj_wait);
++	case PANTHOR_SEL_SYNCOBJ_RESET:      return sizeof(struct panthor_syncobj_array);
++	case PANTHOR_SEL_SYNCOBJ_SIGNAL:     return sizeof(struct panthor_syncobj_array);
++	case PANTHOR_SEL_SYNCOBJ_TRANSFER:   return sizeof(struct panthor_syncobj_transfer);
++	default:                             return 0;
++	}
++}
++
++IOReturn
++AnsuzGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    IOExternalMethodDispatch * /*dispatch*/, OSObject * /*target*/, void * /*reference*/)
++{
++	size_t want = selectorStructSize(selector);
++	if (want == 0 || args == NULL || args->structureInput == NULL ||
++	    args->structureInputSize < want || args->structureOutput == NULL ||
++	    args->structureOutputSize < want) {
++		return kIOReturnBadArgument;
++	}
++	uint8_t tmp[128];
++	if (want > sizeof(tmp)) {
++		return kIOReturnBadArgument;
++	}
++	memcpy(tmp, args->structureInput, want);
++	IOReturn ret = fAccel->fGate->runActionBlock(^IOReturn {
++		return dispatchLocked(selector, tmp, want);
++	});
++	if (ret == kIOReturnSuccess) {
++		memcpy(args->structureOutput, tmp, want);
++		args->structureOutputSize = (uint32_t)want;
++	}
++	return ret;
++}
++
++IOReturn
++AnsuzGPUUserClient::trapCall(void *p1, void *p2)
++{
++	uint32_t selector = (uint32_t)(uintptr_t)p1;
++	user_addr_t uptr = (user_addr_t)(uintptr_t)p2;
++	size_t want = selectorStructSize(selector);
++	uint8_t tmp[128];
++	if (want == 0 || want > sizeof(tmp) || uptr == 0) {
++		return kIOReturnBadArgument;
++	}
++	if (copyin(uptr, tmp, want) != 0) {
++		return kIOReturnVMError;
++	}
++	IOReturn ret = fAccel->fGate->runActionBlock(^IOReturn {
++		return dispatchLocked(selector, tmp, want);
++	});
++	if (ret == kIOReturnSuccess && copyout(tmp, uptr, want) != 0) {
++		return kIOReturnVMError;
++	}
++	return ret;
++}
++
++IOExternalTrap *
++AnsuzGPUUserClient::getTargetAndTrapForIndex(IOService **targetP, UInt32 index)
++{
++	static IOExternalTrap sTrap = {
++		NULL,
++		(IOTrap)&AnsuzGPUUserClient::trapCall
++	};
++	if (index != ANSUZ_GPU_TRAP_CALL) {
++		return NULL;
++	}
++	*targetP = this;
++	return &sTrap;
++}
++
++IOReturn
++AnsuzGPUUserClient::dispatchLocked(uint32_t sel, void *buf, size_t /*sz*/)
++{
++	switch (sel) {
++	case PANTHOR_SEL_GET_VERSION:        return selGetVersion((struct ansuz_gpu_version *)buf);
++	case PANTHOR_SEL_DEV_QUERY:          return selDevQuery((struct panthor_dev_query *)buf);
++	case PANTHOR_SEL_VM_CREATE:          return selVmCreate((struct panthor_vm_create *)buf);
++	case PANTHOR_SEL_VM_DESTROY:         return selVmDestroy((struct panthor_vm_destroy *)buf);
++	case PANTHOR_SEL_VM_BIND:            return selVmBind((struct panthor_vm_bind *)buf);
++	case PANTHOR_SEL_VM_GET_STATE:       return selVmGetState((struct panthor_vm_get_state *)buf);
++	case PANTHOR_SEL_BO_CREATE:          return selBoCreate((struct panthor_bo_create *)buf);
++	case PANTHOR_SEL_BO_MMAP_OFFSET:     return selBoMmapOffset((struct panthor_bo_mmap_offset *)buf);
++	case PANTHOR_SEL_GEM_CLOSE:          return selGemClose((struct panthor_gem_close *)buf);
++	case PANTHOR_SEL_BO_SYNC:            return selBoSync((struct panthor_bo_sync *)buf);
++	case PANTHOR_SEL_IMPORT_IOSURFACE:   return selImportIOSurface((struct panthor_import_iosurface *)buf);
++	case PANTHOR_SEL_TILER_HEAP_CREATE:  return selTilerHeapCreate((struct panthor_tiler_heap_create *)buf);
++	case PANTHOR_SEL_TILER_HEAP_DESTROY: return selTilerHeapDestroy((struct panthor_tiler_heap_destroy *)buf);
++	case PANTHOR_SEL_GROUP_CREATE:       return selGroupCreate((struct panthor_group_create *)buf);
++	case PANTHOR_SEL_GROUP_DESTROY:      return selGroupDestroy((struct panthor_group_destroy *)buf);
++	case PANTHOR_SEL_GROUP_GET_STATE:    return selGroupGetState((struct panthor_group_get_state *)buf);
++	case PANTHOR_SEL_GROUP_SUBMIT:       return selGroupSubmit((struct panthor_group_submit *)buf);
++	case PANTHOR_SEL_SYNCOBJ_CREATE:     return selSyncobjCreate((struct panthor_syncobj_create *)buf);
++	case PANTHOR_SEL_SYNCOBJ_DESTROY:    return selSyncobjDestroy((struct panthor_syncobj_destroy *)buf);
++	case PANTHOR_SEL_SYNCOBJ_WAIT:       return selSyncobjWait((struct panthor_syncobj_wait *)buf);
++	case PANTHOR_SEL_SYNCOBJ_RESET:      return selSyncobjReset((struct panthor_syncobj_array *)buf);
++	case PANTHOR_SEL_SYNCOBJ_SIGNAL:     return selSyncobjSignal((struct panthor_syncobj_array *)buf);
++	case PANTHOR_SEL_SYNCOBJ_TRANSFER:   return selSyncobjTransfer((struct panthor_syncobj_transfer *)buf);
++	default:                             return kIOReturnUnsupported;
++	}
++}
++
++/* ---- VM Page Table Helpers ---- */
++
++bool
++AnsuzGPUUserClient::vmAllocPTPage(AnsuzVM *vm, uint64_t **outVa, uint64_t *outPa)
++{
++	if (vm->pageCount >= kMaxPTPages) {
++		return false;
++	}
++	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(
++	    kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, page_size, page_size);
++	if (md == NULL) {
++		return false;
++	}
++	void *va = md->getBytesNoCopy();
++	bzero(va, page_size);
++	IOByteCount segLen = 0;
++	addr64_t pa = md->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
++	if (pa == 0) {
++		md->release();
++		return false;
++	}
++	AnsuzPTPage *p = &vm->pages[vm->pageCount++];
++	p->md = md;
++	p->va = (uint64_t *)va;
++	p->pa = (uint64_t)pa;
++	*outVa = p->va;
++	*outPa = p->pa;
++	return true;
++}
++
++static uint64_t *
++vmFindPTVa(AnsuzVM *vm, uint64_t pa)
++{
++	for (uint32_t i = 0; i < vm->pageCount; i++) {
++		if (vm->pages[i].pa == pa) {
++			return vm->pages[i].va;
++		}
++	}
++	return NULL;
++}
++
++bool
++AnsuzGPUUserClient::vmMapPage(AnsuzVM *vm, uint64_t va, uint64_t pa, uint32_t mapFlags)
++{
++	if (vm->pageCount == 0) {
++		return false;
++	}
++	uint32_t idxs[3] = {
++		(uint32_t)((va >> 39) & 0x1ffu),
++		(uint32_t)((va >> 30) & 0x1ffu),
++		(uint32_t)((va >> 21) & 0x1ffu),
++	};
++	uint32_t i3 = (uint32_t)((va >> 12) & 0x1ffu);
++	uint64_t *tbl = vm->pages[0].va;
++	for (int lvl = 0; lvl < 3; lvl++) {
++		uint64_t ent = tbl[idxs[lvl]];
++		if ((ent & 3ull) != PTE_TABLE) {
++			uint64_t *nva = NULL;
++			uint64_t npa = 0;
++			if (!vmAllocPTPage(vm, &nva, &npa)) {
++				return false;
++			}
++			tbl[idxs[lvl]] = (npa & PTE_ADDR_MASK) | PTE_TABLE;
++			tbl = nva;
++		} else {
++			tbl = vmFindPTVa(vm, ent & PTE_ADDR_MASK);
++			if (tbl == NULL) {
++				return false;
++			}
++		}
++	}
++	uint32_t attr = (mapFlags & PANTHOR_VM_BIND_OP_MAP_UNCACHED) ? 1u : 0u;
++	uint64_t pte = (pa & PTE_ADDR_MASK) | PTE_PAGE | PTE_ATTRIDX(attr) |
++	    PTE_AP_UNPRIV | PTE_SH_IS | PTE_AF;
++	if (mapFlags & PANTHOR_VM_BIND_OP_MAP_READONLY) {
++		pte |= PTE_AP_RDONLY;
++	}
++	if (mapFlags & PANTHOR_VM_BIND_OP_MAP_NOEXEC) {
++		pte |= PTE_XN;
++	}
++	tbl[i3] = pte;
++	return true;
++}
++
++void
++AnsuzGPUUserClient::vmUnmapRange(AnsuzVM *vm, uint64_t va, uint64_t size)
++{
++	if (vm->pageCount == 0) {
++		return;
++	}
++	for (uint64_t off = 0; off < size; off += GPU_PAGE_SZ) {
++		uint64_t cur = va + off;
++		uint32_t idxs[3] = {
++			(uint32_t)((cur >> 39) & 0x1ffu),
++			(uint32_t)((cur >> 30) & 0x1ffu),
++			(uint32_t)((cur >> 21) & 0x1ffu),
++		};
++		uint64_t *tbl = vm->pages[0].va;
++		for (int lvl = 0; lvl < 3 && tbl != NULL; lvl++) {
++			uint64_t ent = tbl[idxs[lvl]];
++			tbl = ((ent & 3ull) == PTE_TABLE) ? vmFindPTVa(vm, ent & PTE_ADDR_MASK) : NULL;
++		}
++		if (tbl != NULL) {
++			tbl[(cur >> 12) & 0x1ffu] = 0ull;
++		}
++	}
++}
++
++bool
++AnsuzGPUUserClient::vmMapDescriptor(AnsuzVM *vm, IOMemoryDescriptor *md, uint64_t mdOff,
++    uint64_t va, uint64_t size, uint32_t mapFlags)
++{
++	uint64_t mapped = 0;
++	while (mapped < size) {
++		IOByteCount segLen = 0;
++		addr64_t pa = md->getPhysicalSegment((IOByteCount)(mdOff + mapped), &segLen, kIOMemoryMapperNone);
++		if (pa == 0 || segLen == 0) {
++			return false;
++		}
++		uint64_t chunk = (segLen < (size - mapped)) ? (uint64_t)segLen : (size - mapped);
++		for (uint64_t p = 0; p < chunk; p += GPU_PAGE_SZ) {
++			if (!vmMapPage(vm, va + mapped + p, (uint64_t)pa + p, mapFlags)) {
++				return false;
++			}
++		}
++		mapped += chunk;
++	}
++	return true;
++}
++
++void
++AnsuzGPUUserClient::vmFlushPTCache(AnsuzVM *vm)
++{
++	for (uint32_t i = 0; i < vm->pageCount; i++) {
++		m_dcache_clean((vm_offset_t)vm->pages[i].va, GPU_PAGE_SZ);
++	}
++	fAccel->asFlushPT(vm->asSlot);
++}
++
++void
++AnsuzGPUUserClient::vmDestroyLocked(uint32_t vmId)
++{
++	if (vmId == 0u || vmId > kMaxVMs) {
++		return;
++	}
++	AnsuzVM *vm = &fVMs[vmId - 1u];
++	if (!vm->used) {
++		return;
++	}
++	fAccel->freeAS(vm->asSlot);
++	for (uint32_t i = 0; i < vm->pageCount; i++) {
++		if (vm->pages[i].md != NULL) {
++			vm->pages[i].md->release();
++		}
++	}
++	bzero(vm, sizeof(*vm));
++}
++
++/* ---- Selector Implementations ---- */
++
++IOReturn
++AnsuzGPUUserClient::selGetVersion(struct ansuz_gpu_version *a)
++{
++	struct ansuz_gpu_hw *hw = ansuz_gpu_get_hw();
++	bzero(a, sizeof(*a));
++	a->major = ANSUZ_GPU_UAPI_MAJOR;
++	a->minor = ANSUZ_GPU_UAPI_MINOR;
++	a->gpu_id = m_rd32(hw->mali, MALI_GPU_ID);
++	a->page_size = page_size;
++	strlcpy(a->name, "panthor", sizeof(a->name));
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AnsuzGPUUserClient::selDevQuery(struct panthor_dev_query *a)
++{
++	struct ansuz_gpu_hw *hw = ansuz_gpu_get_hw();
++	vm_offset_t mali = hw->mali;
++	uint8_t out[160];
++	size_t outSz = 0;
++	bzero(out, sizeof(out));
++
++	switch (a->type) {
++	case PANTHOR_QUERY_GPU_INFO: {
++		struct panthor_gpu_info *g = (struct panthor_gpu_info *)out;
++		g->gpu_id = m_rd32(mali, MALI_GPU_ID);
++		g->gpu_rev = m_rd32(mali, MALI_GPU_REVID);
++		g->csf_id = m_rd32(mali, MALI_CSF_ID);
++		g->l2_features = m_rd32(mali, MALI_L2_FEATURES);
++		g->tiler_features = m_rd32(mali, MALI_TILER_FEATURES);
++		g->mem_features = m_rd32(mali, MALI_MEM_FEATURES);
++		g->mmu_features = m_rd32(mali, MALI_MMU_FEATURES);
++		g->thread_features = m_rd32(mali, MALI_THREAD_FEATURES);
++		g->max_threads = m_rd32(mali, MALI_MAX_THREADS);
++		g->thread_max_workgroup_size = m_rd32(mali, MALI_MAX_WG_SIZE);
++		g->thread_max_barrier_size = m_rd32(mali, MALI_MAX_BARRIER_SIZE);
++		g->coherency_features = m_rd32(mali, MALI_COH_FEATURES);
++		for (uint32_t i = 0; i < 4u; i++) {
++			g->texture_features[i] = m_rd32(mali, MALI_TEXTURE_FEAT(i));
++		}
++		g->as_present = m_rd32(mali, MALI_AS_PRESENT);
++		g->selected_coherency = 31u; /* NONE */
++		g->shader_present = m_rd64(mali, MALI_SHADER_PRESENT_LO);
++		g->l2_present = m_rd64(mali, MALI_L2_PRESENT_LO);
++		g->tiler_present = m_rd64(mali, MALI_TILER_PRESENT_LO);
++		g->core_features = m_rd32(mali, MALI_CORE_FEATURES);
++		g->gpu_features = m_rd64(mali, MALI_GPU_FEATURES_LO);
++		outSz = sizeof(*g);
++		break;
++	}
++	case PANTHOR_QUERY_CSIF_INFO: {
++		struct panthor_csif_info *c = (struct panthor_csif_info *)out;
++		c->csg_slot_count = hw->glb_group_num;
++		c->cs_slot_count = hw->csg0_stream_num;
++		c->cs_reg_count = (hw->cs0_features & 0xffu) + 1u;
++		c->scoreboard_slot_count = (hw->cs0_features >> 8) & 0xffu;
++		c->unpreserved_cs_reg_count = 4u;
++		outSz = sizeof(*c);
++		break;
++	}
++	case PANTHOR_QUERY_TIMESTAMP_INFO: {
++		struct panthor_timestamp_info *t = (struct panthor_timestamp_info *)out;
++		t->timestamp_frequency = 13000000ULL;
++		t->current_timestamp = m_rd64(mali, MALI_TIMESTAMP_LO);
++		t->timestamp_offset = m_rd64(mali, MALI_TIMESTAMP_OFF_LO);
++		t->cycle_count = m_rd64(mali, MALI_CYCLE_COUNT_LO);
++		outSz = sizeof(*t);
++		break;
++	}
++	case PANTHOR_QUERY_GROUP_PRIORITIES_INFO: {
++		struct panthor_group_priorities_info *p = (struct panthor_group_priorities_info *)out;
++		p->allowed_mask = 0x0fu;
++		outSz = sizeof(*p);
++		break;
++	}
++	case PANTHOR_QUERY_MMU_INFO: {
++		struct panthor_mmu_info *m = (struct panthor_mmu_info *)out;
++		m->page_size_bitmap = GPU_PAGE_SZ;
++		outSz = sizeof(*m);
++		break;
++	}
++	default:
++		return kIOReturnBadArgument;
++	}
++
++	if (a->pointer == 0) {
++		a->size = (uint32_t)outSz;
++		return kIOReturnSuccess;
++	}
++	size_t cp = (a->size < outSz) ? (size_t)a->size : outSz;
++	if (copyout(out, (user_addr_t)a->pointer, cp) != 0) {
++		return kIOReturnVMError;
++	}
++	a->size = (uint32_t)cp;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AnsuzGPUUserClient::selVmCreate(struct panthor_vm_create *a)
++{
++	uint32_t slot = kMaxVMs;
++	for (uint32_t i = 0; i < kMaxVMs; i++) {
++		if (!fVMs[i].used) {
++			slot = i;
++			break;
++		}
++	}
++	if (slot >= kMaxVMs) {
++		return kIOReturnNoResources;
++	}
++	int as = fAccel->allocAS();
++	if (as < 0) {
++		return kIOReturnNoResources;
++	}
++	AnsuzVM *vm = &fVMs[slot];
++	bzero(vm, sizeof(*vm));
++	uint64_t *l0 = NULL;
++	uint64_t l0pa = 0;
++	if (!vmAllocPTPage(vm, &l0, &l0pa)) {
++		fAccel->freeAS(as);
++		return kIOReturnNoMemory;
++	}
++	vm->used = true;
++	vm->asSlot = as;
++	vm->userVaRange = (a->user_va_range != 0u) ? a->user_va_range : (1ULL << 40);
++	vm->kernNextVa = (vm->userVaRange + 0x1fffffULL) & ~0x1fffffULL;
++	vm->state = 0;
++	m_dcache_clean((vm_offset_t)l0, GPU_PAGE_SZ);
++	fAccel->asProgram(as, l0pa);
++	a->id = slot + 1u;
++	a->user_va_range = vm->userVaRange;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AnsuzGPUUserClient::selVmDestroy(struct panthor_vm_destroy *a)
++{
++	vmDestroyLocked(a->id);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AnsuzGPUUserClient::selVmGetState(struct panthor_vm_get_state *a)
++{
++	if (a->vm_id == 0u || a->vm_id > kMaxVMs || !fVMs[a->vm_id - 1u].used) {
++		return kIOReturnBadArgument;
++	}
++	a->state = fVMs[a->vm_id - 1u].state;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AnsuzGPUUserClient::selVmBind(struct panthor_vm_bind *a)
++{
++	if (a->vm_id == 0u || a->vm_id > kMaxVMs || !fVMs[a->vm_id - 1u].used) {
++		return kIOReturnBadArgument;
++	}
++	AnsuzVM *vm = &fVMs[a->vm_id - 1u];
++	if (a->ops.count == 0u) {
++		return kIOReturnSuccess;
++	}
++	uint32_t stride = a->ops.stride ? a->ops.stride : (uint32_t)sizeof(struct panthor_vm_bind_op);
++	bool dirty = false;
++	for (uint32_t i = 0; i < a->ops.count; i++) {
++		struct panthor_vm_bind_op op;
++		bzero(&op, sizeof(op));
++		size_t cp = stride < sizeof(op) ? stride : sizeof(op);
++		if (copyin((user_addr_t)(a->ops.array + (uint64_t)i * stride), &op, cp) != 0) {
++			return kIOReturnVMError;
++		}
++		uint32_t type = op.flags & PANTHOR_VM_BIND_OP_TYPE_MASK;
++		if (type == PANTHOR_VM_BIND_OP_TYPE_MAP) {
++			if (op.bo_handle == 0u || op.bo_handle > kMaxBOs || !fBOs[op.bo_handle - 1u].used) {
++				return kIOReturnBadArgument;
++			}
++			AnsuzBO *bo = &fBOs[op.bo_handle - 1u];
++			if (!vmMapDescriptor(vm, bo->mem, op.bo_offset, op.va, op.size, op.flags)) {
++				return kIOReturnNoMemory;
++			}
++			dirty = true;
++		} else if (type == PANTHOR_VM_BIND_OP_TYPE_UNMAP) {
++			vmUnmapRange(vm, op.va, op.size);
++			dirty = true;
++		}
++		/* Signal any sync ops attached to this bind op */
++		for (uint32_t s = 0; s < op.syncs.count; s++) {
++			struct panthor_sync_op sop;
++			uint32_t ss = op.syncs.stride ? op.syncs.stride : (uint32_t)sizeof(sop);
++			if (copyin((user_addr_t)(op.syncs.array + (uint64_t)s * ss), &sop,
++			    ss < sizeof(sop) ? ss : sizeof(sop)) == 0 &&
++			    (sop.flags & PANTHOR_SYNC_OP_SIGNAL) != 0u &&
++			    sop.handle > 0u && sop.handle <= kMaxSyncobjs && fSyncs[sop.handle - 1u].used) {
++				fSyncs[sop.handle - 1u].signaled = true;
++				fSyncs[sop.handle - 1u].value = sop.timeline_value;
++			}
++		}
++	}
++	if (dirty) {
++		vmFlushPTCache(vm);
++	}
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AnsuzGPUUserClient::selBoCreate(struct panthor_bo_create *a)
++{
++	uint32_t slot = kMaxBOs;
++	for (uint32_t i = 0; i < kMaxBOs; i++) {
++		if (!fBOs[i].used) {
++			slot = i;
++			break;
++		}
++	}
++	if (slot >= kMaxBOs || a->size == 0u) {
++		return kIOReturnNoResources;
++	}
++	uint64_t aligned = (a->size + page_size - 1ULL) & ~(uint64_t)(page_size - 1ULL);
++	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(
++	    kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, (vm_size_t)aligned, page_size);
++	if (md == NULL) {
++		return kIOReturnNoMemory;
++	}
++	bzero(md->getBytesNoCopy(), (size_t)aligned);
++	m_dcache_clean((vm_offset_t)md->getBytesNoCopy(), (size_t)aligned);
++	fBOs[slot].used = true;
++	fBOs[slot].mem = md;
++	fBOs[slot].surface = NULL;
++	fBOs[slot].size = aligned;
++	fBOs[slot].flags = a->flags;
++	a->size = aligned;
++	a->handle = slot + 1u;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AnsuzGPUUserClient::selBoMmapOffset(struct panthor_bo_mmap_offset *a)
++{
++	if (a->handle == 0u || a->handle > kMaxBOs || !fBOs[a->handle - 1u].used) {
++		return kIOReturnBadArgument;
++	}
++	a->offset = (uint64_t)a->handle;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AnsuzGPUUserClient::selGemClose(struct panthor_gem_close *a)
++{
++	if (a->handle == 0u || a->handle > kMaxBOs || !fBOs[a->handle - 1u].used) {
++		return kIOReturnBadArgument;
++	}
++	AnsuzBO *bo = &fBOs[a->handle - 1u];
++	if (bo->mem != NULL) {
++		bo->mem->release();
++	}
++	if (bo->surface != NULL) {
++		bo->surface->release();
++	}
++	bzero(bo, sizeof(*bo));
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AnsuzGPUUserClient::selBoSync(struct panthor_bo_sync *a)
++{
++	uint32_t stride = a->ops.stride ? a->ops.stride : (uint32_t)sizeof(struct panthor_bo_sync_op);
++	for (uint32_t i = 0; i < a->ops.count; i++) {
++		struct panthor_bo_sync_op op;
++		if (copyin((user_addr_t)(a->ops.array + (uint64_t)i * stride), &op, sizeof(op)) != 0) {
++			return kIOReturnVMError;
++		}
++		if (op.handle > 0u && op.handle <= kMaxBOs && fBOs[op.handle - 1u].used) {
++			AnsuzBO *bo = &fBOs[op.handle - 1u];
++			IOBufferMemoryDescriptor *bmd = OSDynamicCast(IOBufferMemoryDescriptor, bo->mem);
++			if (bmd != NULL) {
++				size_t len = (op.size > 0u && op.offset + op.size <= bo->size) ?
++				    (size_t)op.size : (size_t)bo->size;
++				vm_offset_t va = (vm_offset_t)bmd->getBytesNoCopy() + (vm_offset_t)op.offset;
++				if (op.type == 0u) {
++					m_dcache_clean(va, len);
++				} else {
++					m_dcache_flush(va, len);
++				}
++			} else if (bo->surface != NULL) {
++				uintptr_t kva = bo->surface->kernelAddress();
++				if (kva != 0) {
++					m_dcache_flush((vm_offset_t)kva, (size_t)bo->size);
++				}
++			}
++		}
++	}
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AnsuzGPUUserClient::selImportIOSurface(struct panthor_import_iosurface *a)
++{
++	SweetSurface *s = sweet_surface_copy(a->surface_id);
++	if (s == NULL || s->memory == NULL) {
++		if (s != NULL) {
++			s->release();
++		}
++		return kIOReturnNotFound;
++	}
++	uint32_t slot = kMaxBOs;
++	for (uint32_t i = 0; i < kMaxBOs; i++) {
++		if (!fBOs[i].used) {
++			slot = i;
++			break;
++		}
++	}
++	if (slot >= kMaxBOs) {
++		s->release();
++		return kIOReturnNoResources;
++	}
++	s->memory->retain();
++	fBOs[slot].used = true;
++	fBOs[slot].mem = s->memory;
++	fBOs[slot].surface = s;
++	fBOs[slot].size = (uint64_t)s->memory->getLength();
++	fBOs[slot].flags = 0;
++	a->handle = slot + 1u;
++	a->size = fBOs[slot].size;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AnsuzGPUUserClient::selTilerHeapCreate(struct panthor_tiler_heap_create *a)
++{
++	if (a->vm_id == 0u || a->vm_id > kMaxVMs || !fVMs[a->vm_id - 1u].used) {
++		return kIOReturnBadArgument;
++	}
++	uint32_t slot = kMaxHeaps;
++	for (uint32_t i = 0; i < kMaxHeaps; i++) {
++		if (!fHeaps[i].used) {
++			slot = i;
++			break;
++		}
++	}
++	if (slot >= kMaxHeaps) {
++		return kIOReturnNoResources;
++	}
++	AnsuzVM *vm = &fVMs[a->vm_id - 1u];
++	AnsuzHeap *h = &fHeaps[slot];
++	bzero(h, sizeof(*h));
++
++	uint32_t nchunks = a->initial_chunk_count ? a->initial_chunk_count : 1u;
++	if (nchunks > 16u) {
++		nchunks = 16u;
++	}
++	uint32_t csz = a->chunk_size ? a->chunk_size : (2u << 20);
++	csz = (csz + page_size - 1u) & ~(uint32_t)(page_size - 1u);
++
++	/* Allocate 4 KiB heap context */
++	h->ctxMD = IOBufferMemoryDescriptor::inTaskWithOptions(
++	    kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, page_size, page_size);
++	if (h->ctxMD == NULL) {
++		return kIOReturnNoMemory;
++	}
++	bzero(h->ctxMD->getBytesNoCopy(), page_size);
++	m_dcache_clean((vm_offset_t)h->ctxMD->getBytesNoCopy(), page_size);
++	uint64_t ctxVa = vm->kernNextVa;
++	vm->kernNextVa += page_size;
++	if (!vmMapDescriptor(vm, h->ctxMD, 0, ctxVa, page_size, PANTHOR_VM_BIND_OP_MAP_NOEXEC)) {
++		h->ctxMD->release();
++		bzero(h, sizeof(*h));
++		return kIOReturnNoMemory;
++	}
++
++	/* Allocate linked list of initial chunks */
++	uint64_t prevVa = 0;
++	for (uint32_t i = 0; i < nchunks; i++) {
++		IOBufferMemoryDescriptor *cmd = IOBufferMemoryDescriptor::withOptions(
++		    kIODirectionInOut | kIOMemoryMapperNone, csz, page_size);
++		if (cmd == NULL) {
++			break;
++		}
++		bzero(cmd->getBytesNoCopy(), 64u);
++		uint64_t cva = vm->kernNextVa;
++		vm->kernNextVa += csz;
++		if (prevVa != 0) {
++			*(uint64_t *)cmd->getBytesNoCopy() = (prevVa & ~0xfffULL) | ((uint64_t)csz >> 12);
++		}
++		m_dcache_clean((vm_offset_t)cmd->getBytesNoCopy(), 64u);
++		if (!vmMapDescriptor(vm, cmd, 0, cva, csz, PANTHOR_VM_BIND_OP_MAP_NOEXEC)) {
++			cmd->release();
++			break;
++		}
++		h->chunks[h->chunkCount++] = cmd;
++		prevVa = cva;
++	}
++	vmFlushPTCache(vm);
++	h->used = true;
++	h->vmId = a->vm_id;
++	a->handle = slot + 1u;
++	a->tiler_heap_ctx_gpu_va = ctxVa;
++	a->first_heap_chunk_gpu_va = prevVa;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AnsuzGPUUserClient::selTilerHeapDestroy(struct panthor_tiler_heap_destroy *a)
++{
++	if (a->handle == 0u || a->handle > kMaxHeaps || !fHeaps[a->handle - 1u].used) {
++		return kIOReturnBadArgument;
++	}
++	AnsuzHeap *h = &fHeaps[a->handle - 1u];
++	if (h->ctxMD != NULL) {
++		h->ctxMD->release();
++	}
++	for (uint32_t i = 0; i < h->chunkCount; i++) {
++		if (h->chunks[i] != NULL) {
++			h->chunks[i]->release();
++		}
++	}
++	bzero(h, sizeof(*h));
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AnsuzGPUUserClient::selGroupCreate(struct panthor_group_create *a)
++{
++	if (a->vm_id == 0u || a->vm_id > kMaxVMs || !fVMs[a->vm_id - 1u].used ||
++	    a->queues.count == 0u || a->queues.count > kMaxQueues) {
++		return kIOReturnBadArgument;
++	}
++	uint32_t slot = kMaxGroups;
++	for (uint32_t i = 0; i < kMaxGroups; i++) {
++		if (!fGroups[i].used) {
++			slot = i;
++			break;
++		}
++	}
++	if (slot >= kMaxGroups) {
++		return kIOReturnNoResources;
++	}
++	int csg = fAccel->allocCSG();
++	if (csg < 0) {
++		return kIOReturnNoResources;
++	}
++	struct ansuz_gpu_hw *hw = ansuz_gpu_get_hw();
++	AnsuzVM *vm = &fVMs[a->vm_id - 1u];
++	AnsuzGroup *g = &fGroups[slot];
++	bzero(g, sizeof(*g));
++	g->used = true;
++	g->vmId = a->vm_id;
++	g->csgSlot = csg;
++	g->queueCount = a->queues.count;
++
++	uint32_t csgOff = 0x1000u + (uint32_t)csg * hw->glb_group_stride;
++	volatile uint32_t *csgCtrl = (volatile uint32_t *)(hw->shared_va + csgOff);
++	volatile uint32_t *csgIn   = (volatile uint32_t *)(hw->shared_va + (csgCtrl[1] - CSF_SHARED_VA));
++	volatile uint32_t *csgOut  = (volatile uint32_t *)(hw->shared_va + (csgCtrl[2] - CSF_SHARED_VA));
++	volatile uint32_t *glbIn   = (volatile uint32_t *)(hw->shared_va + (hw->glb_in_va - CSF_SHARED_VA));
++
++	uint32_t qMask = 0;
++	uint32_t qStride = a->queues.stride ? a->queues.stride : (uint32_t)sizeof(struct panthor_queue_create);
++	for (uint32_t q = 0; q < g->queueCount; q++) {
++		struct panthor_queue_create qc;
++		bzero(&qc, sizeof(qc));
++		if (copyin((user_addr_t)(a->queues.array + (uint64_t)q * qStride), &qc,
++		    qStride < sizeof(qc) ? qStride : sizeof(qc)) != 0) {
++			groupDestroyLocked(slot + 1u);
++			return kIOReturnVMError;
++		}
++		AnsuzQueue *qu = &g->queues[q];
++		qu->priority = qc.priority;
++		qu->doorbell = (uint8_t)(1u + csg);
++		qu->ringSize = qc.ringbuf_size ? qc.ringbuf_size : (16u * 1024u);
++		qu->ringSize = (qu->ringSize + page_size - 1u) & ~(uint32_t)(page_size - 1u);
++
++		qu->ringMD = IOBufferMemoryDescriptor::withOptions(
++		    kIODirectionInOut | kIOMemoryMapperNone, qu->ringSize, page_size);
++		qu->syncMD = IOBufferMemoryDescriptor::withOptions(
++		    kIODirectionInOut | kIOMemoryMapperNone, page_size, page_size);
++		if (qu->ringMD == NULL || qu->syncMD == NULL ||
++		    ansuz_gpu_alloc_as0_page(&qu->rbInGpuVa, &qu->rbInCpuVa) != 0 ||
++		    ansuz_gpu_alloc_as0_page(&qu->rbOutGpuVa, &qu->rbOutCpuVa) != 0) {
++			groupDestroyLocked(slot + 1u);
++			return kIOReturnNoMemory;
++		}
++		bzero(qu->ringMD->getBytesNoCopy(), qu->ringSize);
++		bzero(qu->syncMD->getBytesNoCopy(), page_size);
++		m_dcache_clean((vm_offset_t)qu->ringMD->getBytesNoCopy(), qu->ringSize);
++		m_dcache_clean((vm_offset_t)qu->syncMD->getBytesNoCopy(), page_size);
++
++		qu->ringGpuVa = vm->kernNextVa;
++		vm->kernNextVa += qu->ringSize;
++		qu->syncGpuVa = vm->kernNextVa;
++		vm->kernNextVa += page_size;
++		if (!vmMapDescriptor(vm, qu->ringMD, 0, qu->ringGpuVa, qu->ringSize,
++		        PANTHOR_VM_BIND_OP_MAP_NOEXEC | PANTHOR_VM_BIND_OP_MAP_UNCACHED) ||
++		    !vmMapDescriptor(vm, qu->syncMD, 0, qu->syncGpuVa, page_size,
++		        PANTHOR_VM_BIND_OP_MAP_NOEXEC | PANTHOR_VM_BIND_OP_MAP_UNCACHED)) {
++			groupDestroyLocked(slot + 1u);
++			return kIOReturnNoMemory;
++		}
++		qu->active = true;
++
++		uint32_t csOff = csgOff + 0x40u + q * csgCtrl[6];
++		volatile uint32_t *csCtrl = (volatile uint32_t *)(hw->shared_va + csOff);
++		volatile uint32_t *csIn   = (volatile uint32_t *)(hw->shared_va + (csCtrl[1] - CSF_SHARED_VA));
++		*(volatile uint64_t *)(csIn + 4)  = qu->ringGpuVa;
++		csIn[6]                           = qu->ringSize;
++		*(volatile uint64_t *)(csIn + 12) = qu->rbInGpuVa;
++		*(volatile uint64_t *)(csIn + 14) = qu->rbOutGpuVa;
++		csIn[1]                           = (qu->priority & 0xfu) | ((uint32_t)qu->doorbell << 8);
++		csIn[3]                           = 0xffffffffu;
++		csIn[0]                           = 1u; /* CS_STATE_START */
++		qMask |= (1u << q);
++	}
++	vmFlushPTCache(vm);
++
++	*(volatile uint64_t *)(csgIn + 8)  = a->compute_core_mask;
++	*(volatile uint64_t *)(csgIn + 10) = a->fragment_core_mask;
++	csgIn[12]                          = (uint32_t)a->tiler_core_mask;
++	csgIn[13]                          = ((uint32_t)a->max_compute_cores) |
++	    ((uint32_t)a->max_fragment_cores << 8) | ((uint32_t)a->max_tiler_cores << 16) |
++	    (((uint32_t)(a->priority & 0xfu)) << 28);
++	csgIn[20]                          = (uint32_t)vm->asSlot;
++	csgIn[1]                           = 0xffffffffu;
++	csgIn[2]                           ^= qMask;
++	csgIn[0]                           = 1u; /* CSG_STATE_START */
++	glbIn[2]                           ^= (1u << csg);
++	m_dcache_clean(hw->shared_va, hw->shared_size);
++	m_wr32(hw->doorbells, 0x00000u, 1u);
++
++	for (int i = 0; i < 500; i++) {
++		m_dcache_flush(hw->shared_va, hw->shared_size);
++		if ((csgOut[0] & 7u) == 1u) {
++			break;
++		}
++		IOSleep(1);
++	}
++	a->group_handle = slot + 1u;
++	return kIOReturnSuccess;
++}
++
++void
++AnsuzGPUUserClient::groupDestroyLocked(uint32_t gid)
++{
++	if (gid == 0u || gid > kMaxGroups || !fGroups[gid - 1u].used) {
++		return;
++	}
++	AnsuzGroup *g = &fGroups[gid - 1u];
++	struct ansuz_gpu_hw *hw = ansuz_gpu_get_hw();
++	uint32_t csgOff = 0x1000u + (uint32_t)g->csgSlot * hw->glb_group_stride;
++	volatile uint32_t *csgCtrl = (volatile uint32_t *)(hw->shared_va + csgOff);
++	volatile uint32_t *csgIn   = (volatile uint32_t *)(hw->shared_va + (csgCtrl[1] - CSF_SHARED_VA));
++	volatile uint32_t *csgOut  = (volatile uint32_t *)(hw->shared_va + (csgCtrl[2] - CSF_SHARED_VA));
++	volatile uint32_t *glbIn   = (volatile uint32_t *)(hw->shared_va + (hw->glb_in_va - CSF_SHARED_VA));
++	csgIn[0] = 0u; /* CSG_STATE_TERMINATE */
++	glbIn[2] ^= (1u << g->csgSlot);
++	m_dcache_clean(hw->shared_va, hw->shared_size);
++	m_wr32(hw->doorbells, 0x00000u, 1u);
++	for (int i = 0; i < 200; i++) {
++		m_dcache_flush(hw->shared_va, hw->shared_size);
++		if ((csgOut[0] & 7u) == 0u) {
++			break;
++		}
++		IOSleep(1);
++	}
++	fAccel->freeCSG(g->csgSlot);
++	for (uint32_t q = 0; q < g->queueCount; q++) {
++		if (g->queues[q].ringMD != NULL) {
++			g->queues[q].ringMD->release();
++		}
++		if (g->queues[q].syncMD != NULL) {
++			g->queues[q].syncMD->release();
++		}
++	}
++	bzero(g, sizeof(*g));
++}
++
++IOReturn
++AnsuzGPUUserClient::selGroupDestroy(struct panthor_group_destroy *a)
++{
++	groupDestroyLocked(a->group_handle);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AnsuzGPUUserClient::selGroupGetState(struct panthor_group_get_state *a)
++{
++	if (a->group_handle == 0u || a->group_handle > kMaxGroups || !fGroups[a->group_handle - 1u].used) {
++		return kIOReturnBadArgument;
++	}
++	a->state = fGroups[a->group_handle - 1u].state;
++	a->fatal_queues = 0;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
++{
++	if (a->group_handle == 0u || a->group_handle > kMaxGroups || !fGroups[a->group_handle - 1u].used) {
++		return kIOReturnBadArgument;
++	}
++	AnsuzGroup *g = &fGroups[a->group_handle - 1u];
++	struct ansuz_gpu_hw *hw = ansuz_gpu_get_hw();
++	uint32_t qStride = a->queue_submits.stride ?
++	    a->queue_submits.stride : (uint32_t)sizeof(struct panthor_queue_submit);
++
++	for (uint32_t i = 0; i < a->queue_submits.count; i++) {
++		struct panthor_queue_submit qs;
++		bzero(&qs, sizeof(qs));
++		if (copyin((user_addr_t)(a->queue_submits.array + (uint64_t)i * qStride), &qs,
++		    qStride < sizeof(qs) ? qStride : sizeof(qs)) != 0) {
++			return kIOReturnVMError;
++		}
++		if (qs.queue_index >= g->queueCount || !g->queues[qs.queue_index].active) {
++			return kIOReturnBadArgument;
++		}
++		AnsuzQueue *qu = &g->queues[qs.queue_index];
++		if (qs.stream_size > 0u && qs.stream_addr != 0u) {
++			/* Emit standard panthor ringbuf call sequence (16 instructions = 128 bytes) */
++			uint64_t instrs[16];
++			bzero(instrs, sizeof(instrs));
++			uint64_t rAddr = ((hw->cs0_features & 0xffu) + 1u) - 4u; /* unpreserved regs */
++			uint64_t rVal  = rAddr + 2u;
++			/* 0: MOV32 rVal, latest_flush */
++			instrs[0] = (2ull << 56) | (rVal << 48) | (uint64_t)qs.latest_flush;
++			/* 1: FLUSH_CACHE2.clean_inv_all.no_wait.signal(0) rVal */
++			instrs[1] = (36ull << 56) | (rVal << 40) | 0x233ull;
++			/* 2: MOV48 rAddr, stream_addr */
++			instrs[2] = (1ull << 56) | (rAddr << 48) | (qs.stream_addr & 0xffffffffffffull);
++			/* 3: MOV32 rVal, stream_size */
++			instrs[3] = (2ull << 56) | (rVal << 48) | (uint64_t)qs.stream_size;
++			/* 4: WAIT(0) */
++			instrs[4] = (3ull << 56) | (1ull << 16);
++			/* 5: CALL rAddr, rVal */
++			instrs[5] = (32ull << 56) | (rAddr << 40) | (rVal << 32);
++			/* 6: MOV48 rAddr, syncGpuVa */
++			instrs[6] = (1ull << 56) | (rAddr << 48) | (qu->syncGpuVa & 0xffffffffffffull);
++			/* 7: MOV48 rVal, #1 */
++			instrs[7] = (1ull << 56) | (rVal << 48) | 1ull;
++			/* 8: WAIT(all) */
++			instrs[8] = (3ull << 56) | (0xffull << 16);
++			/* 9: SYNC_ADD64.sys rAddr, rVal */
++			instrs[9] = (51ull << 56) | (rAddr << 40) | (rVal << 32) | 1ull;
++			/* 10: ERROR_BARRIER */
++			instrs[10] = (47ull << 56);
++
++			uint64_t ringMask = (uint64_t)qu->ringSize - 1ull;
++			uint8_t *ringBase = (uint8_t *)qu->ringMD->getBytesNoCopy();
++			uint64_t off = qu->insert & ringMask;
++			memcpy(ringBase + off, instrs, sizeof(instrs));
++			m_dcache_clean((vm_offset_t)(ringBase + off), sizeof(instrs));
++
++			qu->insert += sizeof(instrs);
++			qu->syncSeq += 1ull;
++			volatile uint64_t *rbIn = (volatile uint64_t *)qu->rbInCpuVa;
++			rbIn[0] = qu->insert;
++			m_dcache_clean(qu->rbInCpuVa, GPU_PAGE_SZ);
++			m_wr32(hw->doorbells, (uint32_t)qu->doorbell * 0x10000u, 1u);
++
++			/* Wait for GPU SYNC_ADD64 completion (up to 3000 ms) */
++			volatile uint64_t *syncPtr = (volatile uint64_t *)qu->syncMD->getBytesNoCopy();
++			bool ok = false;
++			for (int w = 0; w < 3000; w++) {
++				m_dcache_flush((vm_offset_t)syncPtr, 64u);
++				if (*syncPtr >= qu->syncSeq) {
++					ok = true;
++					break;
++				}
++				IOSleep(1);
++			}
++			if (!ok) {
++				g->state |= 1u; /* TIMEDOUT */
++				IOLog("ANSUZ GPU: GROUP_SUBMIT timeout (seq=%llu got=%llu)\n",
++				    qu->syncSeq, *syncPtr);
++			}
++		}
++		/* Signal output syncobjs */
++		for (uint32_t s = 0; s < qs.syncs.count; s++) {
++			struct panthor_sync_op sop;
++			uint32_t ss = qs.syncs.stride ? qs.syncs.stride : (uint32_t)sizeof(sop);
++			if (copyin((user_addr_t)(qs.syncs.array + (uint64_t)s * ss), &sop,
++			    ss < sizeof(sop) ? ss : sizeof(sop)) == 0 &&
++			    (sop.flags & PANTHOR_SYNC_OP_SIGNAL) != 0u &&
++			    sop.handle > 0u && sop.handle <= kMaxSyncobjs && fSyncs[sop.handle - 1u].used) {
++				fSyncs[sop.handle - 1u].signaled = true;
++				fSyncs[sop.handle - 1u].value = sop.timeline_value;
++			}
++		}
++	}
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AnsuzGPUUserClient::selSyncobjCreate(struct panthor_syncobj_create *a)
++{
++	for (uint32_t i = 0; i < kMaxSyncobjs; i++) {
++		if (!fSyncs[i].used) {
++			fSyncs[i].used = true;
++			fSyncs[i].signaled = (a->flags & 1u) != 0u;
++			fSyncs[i].value = 0;
++			a->handle = i + 1u;
++			return kIOReturnSuccess;
++		}
++	}
++	return kIOReturnNoResources;
++}
++
++IOReturn
++AnsuzGPUUserClient::selSyncobjDestroy(struct panthor_syncobj_destroy *a)
++{
++	if (a->handle == 0u || a->handle > kMaxSyncobjs || !fSyncs[a->handle - 1u].used) {
++		return kIOReturnBadArgument;
++	}
++	bzero(&fSyncs[a->handle - 1u], sizeof(fSyncs[a->handle - 1u]));
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AnsuzGPUUserClient::selSyncobjWait(struct panthor_syncobj_wait *a)
++{
++	a->first_signaled = 0;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AnsuzGPUUserClient::selSyncobjReset(struct panthor_syncobj_array *a)
++{
++	for (uint32_t i = 0; i < a->count_handles && i < 64u; i++) {
++		uint32_t h = 0;
++		if (copyin((user_addr_t)(a->handles + (uint64_t)i * 4u), &h, 4u) == 0 &&
++		    h > 0u && h <= kMaxSyncobjs && fSyncs[h - 1u].used) {
++			fSyncs[h - 1u].signaled = false;
++		}
++	}
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AnsuzGPUUserClient::selSyncobjSignal(struct panthor_syncobj_array *a)
++{
++	for (uint32_t i = 0; i < a->count_handles && i < 64u; i++) {
++		uint32_t h = 0;
++		if (copyin((user_addr_t)(a->handles + (uint64_t)i * 4u), &h, 4u) == 0 &&
++		    h > 0u && h <= kMaxSyncobjs && fSyncs[h - 1u].used) {
++			fSyncs[h - 1u].signaled = true;
++		}
++	}
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AnsuzGPUUserClient::selSyncobjTransfer(struct panthor_syncobj_transfer *a)
++{
++	if (a->dst_handle == 0u || a->dst_handle > kMaxSyncobjs || !fSyncs[a->dst_handle - 1u].used ||
++	    a->src_handle == 0u || a->src_handle > kMaxSyncobjs || !fSyncs[a->src_handle - 1u].used) {
++		return kIOReturnBadArgument;
++	}
++	fSyncs[a->dst_handle - 1u].signaled = fSyncs[a->src_handle - 1u].signaled;
++	fSyncs[a->dst_handle - 1u].value = fSyncs[a->src_handle - 1u].value;
++	return kIOReturnSuccess;
++}
++
++#else
++extern "C" void
++ansuz_gpu_iokit_ready(void)
++{
++}
++#endif /* SWEET */

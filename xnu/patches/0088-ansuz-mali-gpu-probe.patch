@@ -81,7 +81,7 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1+2: GPUEB power-on + CSF MCU fi
  	uint32_t version, size;
 --- /dev/null
 +++ b/bsd/dev/ansuz_gpu.c
-@@ -0,0 +1,801 @@
+@@ -0,0 +1,922 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   Mali-G615 MC2 (Valhall Gen 4 / CSF) Phase 1 + Phase 2:
@@ -245,6 +245,37 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1+2: GPUEB power-on + CSF MCU fi
 +	uint32_t data_start;
 +	uint32_t data_end;
 +};
++
++struct ansuz_gpu_hw {
++	vm_offset_t mali;
++	vm_offset_t doorbells;
++	vm_offset_t shared_va;
++	uint32_t    shared_size;
++	uint32_t    glb_in_va;
++	uint32_t    glb_out_va;
++	uint32_t    glb_group_num;
++	uint32_t    glb_group_stride;
++	uint32_t    cs0_features;
++	uint32_t    csg0_stream_num;
++	uint32_t    csg0_stream_stride;
++	uint32_t    ready;
++};
++
++struct ansuz_gpu_hw *ansuz_gpu_get_hw(void);
++int ansuz_gpu_alloc_as0_page(uint64_t *out_gpu_va, vm_offset_t *out_cpu_va);
++extern void ansuz_gpu_iokit_ready(void);
++
++static struct ansuz_gpu_hw g_hw;
++static vm_offset_t g_as0_pt_va;
++static uint64_t    g_as0_pt_pa;
++static uint32_t    g_as0_pt_used;
++static uint32_t    g_as0_pt_max;
++static uint64_t   *g_as0_l0;
++static vm_offset_t g_as0_ram_va;
++static uint64_t    g_as0_ram_pa;
++static uint32_t    g_as0_ram_off;
++static uint32_t    g_as0_ram_bytes;
++static uint64_t    g_as0_next_va = 0x04020000ULL;
 +
 +static int g_gpu_chan;
 +static uint32_t g_gpueb_magic = GPUFREQ_IPI_MAGIC;
@@ -614,7 +645,7 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1+2: GPUEB power-on + CSF MCU fi
 +	}
 +
 +	/* ---- Phase 3A: GLB_PING + CSG 0 / CS 0 real Mali-G615 CSF job execution ---- */
-+	vm_offset_t doorbells = ml_io_map(MALI_GPU_PA + 0x80000ULL, 0x20000u);
++	vm_offset_t doorbells = ml_io_map(MALI_GPU_PA + 0x80000ULL, 0x90000u);
 +	if (doorbells == 0) {
 +		printf("ANSUZ GPU: doorbell ml_io_map failed\n");
 +		return ENOMEM;
@@ -802,7 +833,95 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1+2: GPUEB power-on + CSF MCU fi
 +	    extract, scratch[0], scratch[1], scratch[2]);
 +	printf("ANSUZ GPU: CS0 fault=%08x fatal=%08x AS1_FAULT=%08x @ 0x%llx SHADER_RDY=%08x\n",
 +	    cs0_out[32], cs0_out[33], as1_fsts, as1_faddr, g_rd32(mali, 0x0140u));
-+	return (scratch[0] == 0x1337C0DE42ull) ? 0 : EIO;
++
++	/* Cleanly terminate self-test CSG 0 and disable AS 1 so Panthor userspace owns all slots */
++	cs0_in[0]  = 0u; /* CS_STATE_STOP */
++	csg0_in[2] ^= 1u;
++	csg0_in[0] = 0u; /* CSG_STATE_TERMINATE */
++	glb_in[2]  ^= 1u;
++	gpu_dcache_clean(shared_va, shared_size);
++	g_wr32(doorbells, 0x00000u, 1u);
++	for (int i = 0; i < 200; i++) {
++		gpu_dcache_flush(shared_va, shared_size);
++		if ((csg0_out[0] & 7u) == 0u) {
++			break;
++		}
++		gpu_msleep(1);
++	}
++	g_wr32(mali, as1 + MALI_AS_TRANSTAB_LO, 0u);
++	g_wr32(mali, as1 + MALI_AS_TRANSTAB_HI, 0u);
++	g_wr32(mali, as1 + MALI_AS_MEMATTR_LO, 0u);
++	g_wr32(mali, as1 + MALI_AS_MEMATTR_HI, 0u);
++	g_wr32(mali, as1 + MALI_AS_TRANSCFG_LO, MALI_TRANSCFG_UNMAPPED);
++	g_wr32(mali, as1 + MALI_AS_TRANSCFG_HI, 0u);
++	mali_as_cmd(mali, 1, MALI_AS_CMD_UPDATE);
++
++	/* Save hardware state for IOKit MappleGPUAccelerator (Panthor CSF) */
++	g_as0_pt_va = pt_va;
++	g_as0_pt_pa = pt_pa;
++	g_as0_pt_used = pool.used_pages;
++	g_as0_pt_max = pool.max_pages;
++	g_as0_l0 = l0;
++	g_as0_ram_va = ram_va;
++	g_as0_ram_pa = ram_pa;
++	g_as0_ram_off = ram_off;
++	g_as0_ram_bytes = (uint32_t)ram_bytes;
++
++	g_hw.mali = mali;
++	g_hw.doorbells = doorbells;
++	g_hw.shared_va = shared_va;
++	g_hw.shared_size = shared_size;
++	g_hw.glb_in_va = glb_in_va;
++	g_hw.glb_out_va = glb_out_va;
++	g_hw.glb_group_num = glb_gnum;
++	g_hw.glb_group_stride = glb_gstr;
++	g_hw.cs0_features = cs0_ctrl[0];
++	g_hw.csg0_stream_num = csg0_ctrl[5];
++	g_hw.csg0_stream_stride = csg0_ctrl[6];
++	g_hw.ready = (scratch[0] == 0x1337C0DE42ull) ? 1u : 0u;
++
++	return (g_hw.ready != 0u) ? 0 : EIO;
++}
++
++struct ansuz_gpu_hw *
++ansuz_gpu_get_hw(void)
++{
++	return &g_hw;
++}
++
++int
++ansuz_gpu_alloc_as0_page(uint64_t *out_gpu_va, vm_offset_t *out_cpu_va)
++{
++	if (g_hw.ready == 0u || g_as0_ram_off + GPU_PAGE_SIZE > g_as0_ram_bytes) {
++		return ENOMEM;
++	}
++	vm_offset_t cpu_va = g_as0_ram_va + g_as0_ram_off;
++	uint64_t    pa     = g_as0_ram_pa + g_as0_ram_off;
++	uint64_t    gpu_va = g_as0_next_va;
++	struct mali_pt_pool pool = {
++		.va = g_as0_pt_va,
++		.pa = g_as0_pt_pa,
++		.used_pages = g_as0_pt_used,
++		.max_pages = g_as0_pt_max,
++	};
++	int err = mali_pt_map_page(&pool, g_as0_l0, gpu_va, pa, CSF_IFACE_RD | CSF_IFACE_WR);
++	if (err != 0) {
++		return err;
++	}
++	g_as0_pt_used = pool.used_pages;
++	g_as0_ram_off += GPU_PAGE_SIZE;
++	g_as0_next_va += GPU_PAGE_SIZE;
++	bzero((void *)cpu_va, GPU_PAGE_SIZE);
++	gpu_dcache_clean(cpu_va, GPU_PAGE_SIZE);
++	gpu_dcache_clean(g_as0_pt_va, (size_t)g_as0_pt_used * GPU_PAGE_SIZE);
++	uint32_t as0 = MALI_AS_BASE(0);
++	g_wr32(g_hw.mali, as0 + MALI_AS_LOCKADDR_LO, 47u);
++	g_wr32(g_hw.mali, as0 + MALI_AS_LOCKADDR_HI, 0u);
++	mali_as_cmd(g_hw.mali, 0, MALI_AS_CMD_LOCK);
++	mali_as_cmd(g_hw.mali, 0, MALI_AS_CMD_FLUSH_PT);
++	*out_gpu_va = gpu_va;
++	*out_cpu_va = cpu_va;
++	return 0;
 +}
 +
 +int
@@ -866,7 +985,9 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1+2: GPUEB power-on + CSF MCU fi
 +ansuz_gpu_thread(__unused void *arg, __unused wait_result_t wr)
 +{
 +	gpu_msleep(12000);
-+	(void)ansuz_gpu_probe();
++	if (ansuz_gpu_probe() == 0) {
++		ansuz_gpu_iokit_ready();
++	}
 +}
 +
 +void
