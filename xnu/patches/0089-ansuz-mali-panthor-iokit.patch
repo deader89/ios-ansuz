@@ -354,7 +354,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +#endif /* _ANSUZ_GPU_H */
 --- /dev/null
 +++ b/iokit/Kernel/arm/AnsuzGPU.cpp
-@@ -0,0 +1,1715 @@
+@@ -0,0 +1,1718 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   MappleGPUAccelerator (IOAcceleratorES) — Mali-G615 MC2 Panthor CSF Driver
@@ -1307,7 +1307,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +	bzero(a, sizeof(*a));
 +	a->major = ANSUZ_GPU_UAPI_MAJOR;
 +	a->minor = ANSUZ_GPU_UAPI_MINOR;
-+	a->gpu_id = m_rd32(hw->mali, MALI_GPU_ID);
++	a->gpu_id = 0xa8670000u; /* Mali-G615 (0xb8a3) presented as Valhall CSF v10 (Mali-G610) for Mesa 26.2.6 */
 +	a->page_size = page_size;
 +	strlcpy(a->name, "panthor", sizeof(a->name));
 +	return kIOReturnSuccess;
@@ -1325,7 +1325,10 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +	switch (a->type) {
 +	case PANTHOR_QUERY_GPU_INFO: {
 +		struct panthor_gpu_info *g = (struct panthor_gpu_info *)out;
-+		g->gpu_id = m_rd32(mali, MALI_GPU_ID);
++		/* Mesa 26.2.6 panfrost/panthor has v10 (Mali-G610, 0xa867) and v12 (Mali-G720),
++		 * but no v11 (Mali-G615, 0xb8a3) model entry. Valhall v11 is CSF/ISA-compatible
++		 * with v10, so present 0xa8670000 while keeping real Mali-G615 feature regs. */
++		g->gpu_id = 0xa8670000u;
 +		g->gpu_rev = m_rd32(mali, MALI_GPU_REVID);
 +		g->csf_id = m_rd32(mali, MALI_CSF_ID);
 +		g->l2_features = m_rd32(mali, MALI_L2_FEATURES);
