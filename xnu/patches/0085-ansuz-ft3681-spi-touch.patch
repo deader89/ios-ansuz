@@ -34,7 +34,7 @@ Subject: [PATCH] Add MT6878 SPMI (MT6369 VTP power), FT3681 SPI touch, GPIO butt
  
 --- /dev/null
 +++ b/bsd/dev/ansuz_touch.c
-@@ -0,0 +1,402 @@
+@@ -0,0 +1,411 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   - MT6878 PMIF-SPMI (0x1cc04000) to power on MT6369 VTP LDO (FT3681 VDD)
@@ -310,10 +310,19 @@ Subject: [PATCH] Add MT6878 SPMI (MT6369 VTP power), FT3681 SPI touch, GPIO butt
 +			/* ldo_volt_table2: 0x04=1.8V (boot default), 0x09=2.8V (required by FT3681) */
 +			(void)spmi_write8(MT6369_SID, MT6369_VTP_VSEL, (uint8_t)((vtp_vsel & 0xF0u) | 0x09u));
 +			(void)spmi_write8(MT6369_SID, MT6369_VTP_EN, (uint8_t)(vtp_en | 0x01u));
++			/* Also power on MT6369 VUSB 3.0V LDO (en=0x1c23, vsel=0x1d95=0x0B) for MTU3 USB PHY */
++			uint8_t vusb_en = 0, vusb_vsel = 0;
++			(void)spmi_read8(MT6369_SID, 0x1C23u, &vusb_en);
++			(void)spmi_read8(MT6369_SID, 0x1D95u, &vusb_vsel);
++			(void)spmi_write8(MT6369_SID, 0x1D95u, (uint8_t)((vusb_vsel & 0xF0u) | 0x0Bu));
++			(void)spmi_write8(MT6369_SID, 0x1C23u, (uint8_t)(vusb_en | 0x01u));
 +			ansuz_msleep(20);
 +			(void)spmi_read8(MT6369_SID, MT6369_VTP_EN, &vtp_en);
 +			(void)spmi_read8(MT6369_SID, MT6369_VTP_VSEL, &vtp_vsel);
-+			printf("ANSUZ SPMI: vtp_en after=%02x vsel after=%02x\n", vtp_en, vtp_vsel);
++			uint8_t vusb_after = 0;
++			(void)spmi_read8(MT6369_SID, 0x1C23u, &vusb_after);
++			printf("ANSUZ SPMI: vtp_en=%02x vsel=%02x vusb_en=%02x->%02x vusb_vsel=%02x\n",
++			    vtp_en, vtp_vsel, vusb_en, vusb_after, vusb_vsel);
 +		}
 +	}
 +
