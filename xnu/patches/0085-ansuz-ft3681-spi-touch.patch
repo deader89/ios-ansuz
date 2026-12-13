@@ -34,7 +34,7 @@ Subject: [PATCH] Add MT6878 SPMI (MT6369 VTP power), FT3681 SPI touch, GPIO butt
  
 --- /dev/null
 +++ b/bsd/dev/ansuz_touch.c
-@@ -0,0 +1,453 @@
+@@ -0,0 +1,457 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   - MT6878 PMIF-SPMI (0x1cc04000) to power on MT6369 VTP LDO (FT3681 VDD)
@@ -419,27 +419,31 @@ Subject: [PATCH] Add MT6878 SPMI (MT6369 VTP power), FT3681 SPI touch, GPIO butt
 +		ansuz_msleep(8);
 +		if (spmi_ok) {
 +			static uint32_t bat_ticks = 249u;
++			static bool bat_logged = false;
 +			if (++bat_ticks >= 250u) {
 +				bat_ticks = 0;
 +				(void)spmi_write8(MT6363_SID, 0x1108u, 0x01u);
-+				for (int t = 0; t < 10; t++) {
-+					uint8_t hi = 0, lo = 0;
++				uint8_t hi = 0, lo = 0;
++				for (int t = 0; t < 15; t++) {
++					ansuz_msleep(1);
 +					if (spmi_read8(MT6363_SID, 0x1089u, &hi) == 0 && (hi & 0x80u)) {
-+						if (spmi_read8(MT6363_SID, 0x1088u, &lo) == 0) {
-+							uint32_t raw15 = (((uint32_t)hi << 8) | (uint32_t)lo) & 0x7FFFu;
-+							uint32_t mv = (raw15 * 7360u) >> 15;
-+							if (mv >= 2800u && mv <= 4600u) {
-+								extern volatile unsigned ansuz_bat_mv;
-+								unsigned prev = ansuz_bat_mv;
-+								ansuz_bat_mv = mv;
-+								if (prev == 0u || (mv > prev ? mv - prev : prev - mv) >= 30u) {
-+									printf("ANSUZ BAT: raw=%04x mv=%u\n", raw15, mv);
-+								}
-+							}
-+						}
++						(void)spmi_read8(MT6363_SID, 0x1088u, &lo);
 +						break;
 +					}
-+					ansuz_msleep(1);
++				}
++				uint32_t raw15 = (((uint32_t)hi << 8) | (uint32_t)lo) & 0x7FFFu;
++				uint32_t mv = (raw15 * 7360u) >> 15;
++				if (!bat_logged) {
++					bat_logged = true;
++					printf("ANSUZ BAT: first hi=%02x lo=%02x raw15=%04x mv=%u\n", hi, lo, raw15, mv);
++				}
++				if (mv >= 2800u && mv <= 4600u) {
++					extern volatile unsigned ansuz_bat_mv;
++					unsigned prev = ansuz_bat_mv;
++					ansuz_bat_mv = mv;
++					if (prev == 0u || (mv > prev ? mv - prev : prev - mv) >= 30u) {
++						printf("ANSUZ BAT: raw=%04x mv=%u\n", raw15, mv);
++					}
 +				}
 +			}
 +		}

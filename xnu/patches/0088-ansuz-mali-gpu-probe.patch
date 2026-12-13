@@ -31,7 +31,7 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1: GPUEB Mailbox 0 power-on + GP
  }
 --- /dev/null
 +++ b/bsd/dev/ansuz_gpu.c
-@@ -0,0 +1,185 @@
+@@ -0,0 +1,192 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   Mali-G615 MC2 (Valhall Gen 4 / CSF) Phase 1:
@@ -109,16 +109,18 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1: GPUEB Mailbox 0 power-on + GP
 +	thread_block(THREAD_CONTINUE_NULL);
 +}
 +
++static uint32_t g_gpueb_magic = GPUFREQ_IPI_MAGIC;
++
 +static int
 +gpueb_send_cmd(vm_offset_t mbox, vm_offset_t ctrl, uint32_t cmd_id,
-+    uint32_t target, uint32_t arg0, uint32_t *ret_val)
++    uint32_t target, uint32_t arg0, uint32_t arg1, uint32_t *ret_val)
 +{
 +	uint32_t pkt[8] = {
-+		GPUFREQ_IPI_MAGIC,
++		g_gpueb_magic,
 +		cmd_id,
 +		target,
 +		arg0,
-+		0, 0, 0, 0
++		arg1, 0, 0, 0
 +	};
 +
 +	/* Clear any stale recv bit for pin 1 */
@@ -167,18 +169,23 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1: GPUEB Mailbox 0 power-on + GP
 +		return ENOMEM;
 +	}
 +
-+	printf("ANSUZ GPU: GPUEB GPR0=%08x GPR1=%08x send=%08x recv=%08x\n",
++	uint32_t gpr13 = g_rd32(mbox, GPUEB_GPR_OFF + 13u * 4u);
++	if (gpr13 != 0u) {
++		g_gpueb_magic = gpr13;
++	}
++	printf("ANSUZ GPU: GPUEB GPR0=%08x GPR12=%08x GPR13(magic)=%08x GPR14=%08x\n",
 +	    g_rd32(mbox, GPUEB_GPR_OFF),
-+	    g_rd32(mbox, GPUEB_GPR_OFF + 4u),
-+	    g_rd32(ctrl, GPUEB_MBOX0_SEND_OFF),
-+	    g_rd32(ctrl, GPUEB_MBOX0_RECV_OFF));
++	    g_rd32(mbox, GPUEB_GPR_OFF + 12u * 4u),
++	    gpr13,
++	    g_rd32(mbox, GPUEB_GPR_OFF + 14u * 4u));
 +
 +	uint32_t ret = 0xFFFFFFFFu;
-+	if (gpueb_send_cmd(mbox, ctrl, CMD_POWER_CONTROL, 0u, 1u, &ret) != 0) {
++	(void)gpueb_send_cmd(mbox, ctrl, 0u /* CMD_INIT_SHARED_MEM */, 0u, 0x7fe70000u, 0x4000u, NULL);
++	if (gpueb_send_cmd(mbox, ctrl, CMD_POWER_CONTROL, 0u, 1u, 0u, &ret) != 0) {
 +		return ETIMEDOUT;
 +	}
-+	(void)gpueb_send_cmd(mbox, ctrl, CMD_ACTIVE_SLEEP_CONTROL, 0u, 1u, NULL);
-+	gpu_msleep(5);
++	(void)gpueb_send_cmd(mbox, ctrl, CMD_ACTIVE_SLEEP_CONTROL, 0u, 1u, 0u, NULL);
++	gpu_msleep(10);
 +
 +	uint32_t gpu_id   = g_rd32(mali, MALI_GPU_ID);
 +	uint32_t l2_feat  = g_rd32(mali, MALI_L2_FEATURES);
