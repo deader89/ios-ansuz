@@ -1,12 +1,14 @@
 From: ios-ansuz
-Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1: GPUEB Mailbox 0 power-on + GPU_ID probe
+Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1+2: GPUEB power-on + CSF MCU firmware boot
 
-- Adds bsd/dev/ansuz_gpu.c implementing MT6878 GPUEB Mailbox 0 IPI
-  (IPI_ID_GPUFREQ, pin 1, CMD_POWER_CONTROL=6, CMD_ACTIVE_SLEEP_CONTROL=7)
-- Powers on Mali-G615 MC2 (0x13000000) via GPUEB and probes GPU_ID,
-  L2/TILER/MEM/MMU features, SHADER_PRESENT, L2_PRESENT, and MCU_STATUS
-- Gated on boot-arg ansuz_gpu=1 (default 0 for safe boot); can also be
-  triggered live from the USB debug console ('gpu' command)
+- Exports sweet_ufs_read_fw() from bsd/dev/sweet_ufs.c to read a raw firmware
+  blob from the 512 KiB slot immediately before SWEETLOG ("ANSUZFW0" header)
+- Powers on Mali-G615 MC2 (0x13000000) via MT6878 GPUEB Mailbox 0 IPI
+- Powers on L2 cache, parses mali_csffw.bin (panthor CSF binary format),
+  allocates contiguous wired RAM + AArch64 4K L0->L1->L2->L3 page tables,
+  programs Mali MMU AS 0, starts the CSF MCU (MCU_CONTROL_AUTO), and reads
+  GLB_VERSION / GLB_FEATURES / GLB_GROUP_NUM from the shared interface (VA 0x4000000)
+- Gated on boot-arg ansuz_gpu=1 (default 0 for safe boot)
 
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
@@ -29,14 +31,65 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1: GPUEB Mailbox 0 power-on + GP
  	}
  	return 0;
  }
+@@ -732,6 +734,47 @@
+ 	return os_atomic_load(&sweet_log_total, relaxed);
+ }
+ 
++/*
++ * Read raw firmware blob from the 512 KiB slot immediately before SWEETLOG:
++ *   block = su.first_block + su.nblocks - SWEET_LOG_BLOCKS - 128
++ * First 4 KiB block header: "ANSUZFW0" | u32 size | u32 crc32 | u32 pad
++ */
++int sweet_ufs_read_fw(void *dst, uint32_t max_bytes, uint32_t *out_len);
++
++int
++sweet_ufs_read_fw(void *dst, uint32_t max_bytes, uint32_t *out_len)
++{
++	if (su.nblocks < SWEET_LOG_BLOCKS + 128u || su.dma == 0) {
++		return ENXIO;
++	}
++	uint64_t base = su.first_block + su.nblocks - SWEET_LOG_BLOCKS - 128u;
++	uint8_t *bounce = (uint8_t *)(su.dma + DMA_BOUNCE);
++
++	lck_mtx_lock(&sweet_ufs_lock);
++	int err = ufs_read_blocks(base, 1);
++	if (err == 0) {
++		if (bcmp(bounce, "ANSUZFW0", 8) != 0) {
++			err = ENOENT;
++		} else {
++			uint32_t fw_len = *(uint32_t *)(bounce + 8);
++			if (fw_len == 0 || fw_len > max_bytes || fw_len > (127u * UFS_BLOCK)) {
++				err = EINVAL;
++			} else {
++				uint32_t nblks = (fw_len + UFS_BLOCK - 1u) / UFS_BLOCK;
++				err = ufs_read_blocks(base + 1u, nblks);
++				if (err == 0) {
++					memcpy(dst, bounce, fw_len);
++					if (out_len != NULL) {
++						*out_len = fw_len;
++					}
++				}
++			}
++		}
++	}
++	lck_mtx_unlock(&sweet_ufs_lock);
++	return err;
++}
++
+ struct sweet_log_header {
+ 	char magic[8];
+ 	uint32_t version, size;
 --- /dev/null
 +++ b/bsd/dev/ansuz_gpu.c
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,607 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
-+ *   Mali-G615 MC2 (Valhall Gen 4 / CSF) Phase 1:
-+ *   - Power on GPU via MT6878 GPUEB Mailbox 0 (IPI_ID_GPUFREQ, pin 1)
-+ *   - Probe Mali CSF registers at 0x13000000 (GPU_ID, features, SHADER_PRESENT, MCU_STATUS)
++ *   Mali-G615 MC2 (Valhall Gen 4 / CSF) Phase 1 + Phase 2:
++ *   - Phase 1: Power on GPU via MT6878 GPUEB Mailbox 0 (IPI_ID_GPUFREQ, pin 1)
++ *     and probe Mali CSF registers at 0x13000000
++ *   - Phase 2: Power on L2, load mali_csffw.bin from raw UFS slot, build
++ *     AArch64 4K page tables for MMU AS 0, boot the CSF MCU, and read
++ *     GLB_VERSION / GLB_FEATURES / GLB_GROUP_NUM from VA 0x04000000
 + *
 + * Enable at boot with boot-arg ansuz_gpu=1, or call ansuz_gpu_probe() live.
 + */
@@ -45,10 +98,15 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1: GPUEB Mailbox 0 power-on + GP
 +#include <kern/clock.h>
 +#include <kern/sched_prim.h>
 +#include <kern/thread.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
 +#include <pexpert/pexpert.h>
++#include <libkern/libkern.h>
 +
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 +extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 +extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern int sweet_ufs_read_fw(void *dst, uint32_t max_bytes, uint32_t *out_len);
 +
 +void ansuz_gpu_init(void);
 +int ansuz_gpu_probe(void);
@@ -71,7 +129,7 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1: GPUEB Mailbox 0 power-on + GP
 +#define CMD_POWER_CONTROL        6u
 +#define CMD_ACTIVE_SLEEP_CONTROL 7u
 +
-+/* Mali-G615 MC2 CSF MMIO (from live_fdt.dtb) */
++/* Mali-G615 MC2 CSF MMIO (from live_fdt.dtb + panthor_*_regs.h) */
 +#define MALI_GPU_PA              0x13000000ULL
 +#define MALI_GPU_SIZE            0x10000u
 +#define MALI_GPU_ID              0x0000u
@@ -79,13 +137,117 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1: GPUEB Mailbox 0 power-on + GP
 +#define MALI_TILER_FEATURES      0x000Cu
 +#define MALI_MEM_FEATURES        0x0010u
 +#define MALI_MMU_FEATURES        0x0014u
++#define MALI_AS_PRESENT          0x0018u
++#define MALI_CSF_ID              0x001Cu
++#define MALI_GPU_INT_RAWSTAT     0x0020u
++#define MALI_GPU_INT_CLEAR       0x0024u
++#define MALI_GPU_INT_MASK        0x0028u
++#define MALI_GPU_STATUS          0x0034u
++#define MALI_GPU_FAULT_STATUS    0x003Cu
++#define MALI_GPU_FAULT_ADDR_LO   0x0040u
++#define MALI_GPU_FAULT_ADDR_HI   0x0044u
 +#define MALI_SHADER_PRESENT_LO   0x0100u
 +#define MALI_TILER_PRESENT_LO    0x0110u
 +#define MALI_L2_PRESENT_LO       0x0120u
++#define MALI_L2_READY_LO         0x0160u
++#define MALI_L2_PWRON_LO         0x01A0u
++#define MALI_COHERENCY_FEATURES  0x0300u
++#define MALI_COHERENCY_PROTOCOL  0x0304u
++#define MALI_COHERENCY_NONE      31u
++
 +#define MALI_MCU_CONTROL         0x0700u
++#define   MALI_MCU_CTRL_DISABLE  0u
++#define   MALI_MCU_CTRL_ENABLE   1u
++#define   MALI_MCU_CTRL_AUTO     2u
 +#define MALI_MCU_STATUS          0x0704u
++#define   MALI_MCU_STS_DISABLED  0u
++#define   MALI_MCU_STS_ENABLED   1u
++#define   MALI_MCU_STS_HALT      2u
++#define   MALI_MCU_STS_FATAL     3u
++
++#define MALI_JOB_INT_RAWSTAT     0x1000u
++#define MALI_JOB_INT_CLEAR       0x1004u
++#define MALI_JOB_INT_MASK        0x1008u
++#define   MALI_JOB_INT_GLOBAL_IF (1u << 31)
++
++#define MALI_MMU_INT_RAWSTAT     0x2000u
++#define MALI_MMU_INT_CLEAR       0x2004u
++#define MALI_MMU_INT_MASK        0x2008u
++
++#define MALI_AS_BASE(n)          (0x2400u + 0x40u * (n))
++#define MALI_AS_TRANSTAB_LO      0x00u
++#define MALI_AS_TRANSTAB_HI      0x04u
++#define MALI_AS_MEMATTR_LO       0x08u
++#define MALI_AS_MEMATTR_HI       0x0Cu
++#define MALI_AS_LOCKADDR_LO      0x10u
++#define MALI_AS_LOCKADDR_HI      0x14u
++#define MALI_AS_COMMAND          0x18u
++#define   MALI_AS_CMD_UPDATE     1u
++#define   MALI_AS_CMD_LOCK       2u
++#define   MALI_AS_CMD_FLUSH_MEM  5u
++#define MALI_AS_FAULTSTATUS      0x1Cu
++#define MALI_AS_FAULTADDR_LO     0x20u
++#define MALI_AS_FAULTADDR_HI     0x24u
++#define MALI_AS_STATUS           0x28u
++#define   MALI_AS_STATUS_ACTIVE  1u
++#define MALI_AS_TRANSCFG_LO      0x30u
++#define MALI_AS_TRANSCFG_HI      0x34u
++#define   MALI_TRANSCFG_UNMAPPED   1u
++#define   MALI_TRANSCFG_AARCH64_4K 6u
++#define   MALI_TRANSCFG_INA(x)     ((x) << 6)
++#define   MALI_TRANSCFG_PTW_WB     (2u << 24)
++#define   MALI_TRANSCFG_PTW_RA     (1u << 30)
++
++/* AttrIndx 0 = 0x8f (WB, RW-alloc, GPU-internal shareable); AttrIndx 1..7 = 0x4c (NC) */
++#define MALI_MEMATTR_LO          0x4c4c4c8fu
++#define MALI_MEMATTR_HI          0x4c4c4c4cu
++
++/* AArch64 4 KiB Stage-1 page table descriptors */
++#define GPU_PAGE_SIZE            4096u
++#define PTE_TABLE                3ull
++#define PTE_PAGE                 3ull
++#define PTE_ATTRIDX(idx)         ((uint64_t)(idx) << 2)
++#define PTE_AP_UNPRIV            (1ull << 6)
++#define PTE_AP_RDONLY            (1ull << 7)
++#define PTE_SH_IS                (3ull << 8)
++#define PTE_AF                   (1ull << 10)
++#define PTE_XN                   (3ull << 53)
++#define PTE_ADDR_MASK            0x0000fffffffff000ull
++
++/* Mali CSF firmware binary format (mali_csffw.bin) */
++#define CSF_FW_MAGIC             0xc3f13a6eu
++#define CSF_FW_ENTRY_IFACE       0u
++#define CSF_IFACE_RD             (1u << 0)
++#define CSF_IFACE_WR             (1u << 1)
++#define CSF_IFACE_EX             (1u << 2)
++#define CSF_IFACE_CM_SHIFT       3u
++#define CSF_IFACE_CM_MASK        3u
++#define CSF_IFACE_CM_CACHED      1u
++#define CSF_IFACE_PROT           (1u << 5)
++#define CSF_IFACE_SHARED         (1u << 30)
++#define CSF_MCU_SHARED_VA        0x04000000u
++
++struct csf_fw_hdr {
++	uint32_t magic;
++	uint8_t  minor;
++	uint8_t  major;
++	uint16_t pad1;
++	uint32_t version_hash;
++	uint32_t pad2;
++	uint32_t size;
++};
++
++struct csf_fw_section_hdr {
++	uint32_t flags;
++	uint32_t va_start;
++	uint32_t va_end;
++	uint32_t data_start;
++	uint32_t data_end;
++};
 +
 +static int g_gpu_chan;
++static uint32_t g_gpueb_magic = GPUFREQ_IPI_MAGIC;
++static uint8_t g_fw_blob[320u * 1024u];
 +
 +static inline uint32_t
 +g_rd32(vm_offset_t base, uint32_t off)
@@ -101,6 +263,30 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1: GPUEB Mailbox 0 power-on + GP
 +}
 +
 +static void
++gpu_dcache_clean(vm_offset_t addr, size_t len)
++{
++	vm_offset_t p = addr & ~(vm_offset_t)63u;
++	vm_offset_t end = addr + len;
++	while (p < end) {
++		__asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
++		p += 64u;
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static void
++gpu_dcache_flush(vm_offset_t addr, size_t len)
++{
++	vm_offset_t p = addr & ~(vm_offset_t)63u;
++	vm_offset_t end = addr + len;
++	while (p < end) {
++		__asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
++		p += 64u;
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static void
 +gpu_msleep(uint32_t ms)
 +{
 +	uint64_t dl;
@@ -108,8 +294,6 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1: GPUEB Mailbox 0 power-on + GP
 +	assert_wait_deadline((event_t)&g_gpu_chan, THREAD_UNINT, dl);
 +	thread_block(THREAD_CONTINUE_NULL);
 +}
-+
-+static uint32_t g_gpueb_magic = GPUFREQ_IPI_MAGIC;
 +
 +static int
 +gpueb_send_cmd(vm_offset_t mbox, vm_offset_t ctrl, uint32_t cmd_id,
@@ -127,26 +311,20 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1: GPUEB Mailbox 0 power-on + GP
 +		0u
 +	};
 +
-+	/* Clear any stale recv bit for pin 1 */
 +	if (g_rd32(ctrl, GPUEB_MBOX0_RECV_OFF) & GPUEB_PIN_GPUFREQ_BIT) {
 +		g_wr32(ctrl, GPUEB_MBOX0_CLR_OFF, GPUEB_PIN_GPUFREQ_BIT);
 +	}
-+
-+	/* Write 8-word payload into send slot */
 +	for (uint32_t i = 0; i < 8u; i++) {
 +		g_wr32(mbox, GPUEB_IPI_SEND_OFF + i * 4u, pkt[i]);
 +	}
-+
-+	/* Ring GPUEB doorbell for pin 1 */
 +	g_wr32(ctrl, GPUEB_MBOX0_SET_OFF, GPUEB_PIN_GPUFREQ_BIT);
 +
-+	/* Poll for reply (up to 500 ms) */
 +	for (int i = 0; i < 500; i++) {
 +		if (g_rd32(ctrl, GPUEB_MBOX0_RECV_OFF) & GPUEB_PIN_GPUFREQ_BIT) {
 +			uint32_t r0 = g_rd32(mbox, GPUEB_IPI_RECV_OFF + 0u);
 +			uint32_t r1 = g_rd32(mbox, GPUEB_IPI_RECV_OFF + 4u);
 +			uint32_t r2 = g_rd32(mbox, GPUEB_IPI_RECV_OFF + 8u);
-+			uint32_t r4 = g_rd32(mbox, GPUEB_IPI_RECV_OFF + 16u); /* u.return_value at +0x10 */
++			uint32_t r4 = g_rd32(mbox, GPUEB_IPI_RECV_OFF + 16u);
 +			g_wr32(ctrl, GPUEB_MBOX0_CLR_OFF, GPUEB_PIN_GPUFREQ_BIT);
 +			printf("ANSUZ GPU: GPUEB cmd=%u reply: magic=%08x cmd=%u target=%u ret=%d\n",
 +			    cmd_id, r0, r1, r2, (int)r4);
@@ -160,6 +338,277 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1: GPUEB Mailbox 0 power-on + GP
 +	printf("ANSUZ GPU: GPUEB cmd=%u timeout (send=%08x recv=%08x)\n",
 +	    cmd_id, g_rd32(ctrl, GPUEB_MBOX0_SEND_OFF), g_rd32(ctrl, GPUEB_MBOX0_RECV_OFF));
 +	return ETIMEDOUT;
++}
++
++static bool
++mali_as_wait(vm_offset_t mali, uint32_t as)
++{
++	uint32_t base = MALI_AS_BASE(as);
++	for (int i = 0; i < 1000; i++) {
++		if ((g_rd32(mali, base + MALI_AS_STATUS) & MALI_AS_STATUS_ACTIVE) == 0u) {
++			return true;
++		}
++		delay(100);
++	}
++	printf("ANSUZ GPU: AS%u stuck active\n", as);
++	return false;
++}
++
++static void
++mali_as_cmd(vm_offset_t mali, uint32_t as, uint32_t cmd)
++{
++	(void)mali_as_wait(mali, as);
++	g_wr32(mali, MALI_AS_BASE(as) + MALI_AS_COMMAND, cmd);
++	(void)mali_as_wait(mali, as);
++}
++
++/* Simple bump allocator for 4 KiB page tables in a contiguous 64 KiB pool */
++struct mali_pt_pool {
++	vm_offset_t va;
++	uint64_t    pa;
++	uint32_t    used_pages;
++	uint32_t    max_pages;
++};
++
++static int
++mali_pt_alloc_page(struct mali_pt_pool *pool, uint64_t **out_va, uint64_t *out_pa)
++{
++	if (pool->used_pages >= pool->max_pages) {
++		return ENOMEM;
++	}
++	uint32_t idx = pool->used_pages++;
++	*out_va = (uint64_t *)(pool->va + (vm_offset_t)idx * GPU_PAGE_SIZE);
++	*out_pa = pool->pa + (uint64_t)idx * GPU_PAGE_SIZE;
++	return 0;
++}
++
++static int
++mali_pt_map_page(struct mali_pt_pool *pool, uint64_t *l0, uint64_t va, uint64_t pa, uint32_t flags)
++{
++	uint32_t i0 = (uint32_t)((va >> 39) & 0x1ffu);
++	uint32_t i1 = (uint32_t)((va >> 30) & 0x1ffu);
++	uint32_t i2 = (uint32_t)((va >> 21) & 0x1ffu);
++	uint32_t i3 = (uint32_t)((va >> 12) & 0x1ffu);
++
++	uint64_t *tbl = l0;
++	uint32_t idxs[3] = { i0, i1, i2 };
++	for (int lvl = 0; lvl < 3; lvl++) {
++		uint64_t ent = tbl[idxs[lvl]];
++		if ((ent & 3ull) != PTE_TABLE) {
++			uint64_t *next_va = NULL;
++			uint64_t next_pa = 0;
++			int err = mali_pt_alloc_page(pool, &next_va, &next_pa);
++			if (err != 0) {
++				return err;
++			}
++			tbl[idxs[lvl]] = (next_pa & PTE_ADDR_MASK) | PTE_TABLE;
++			tbl = next_va;
++		} else {
++			uint64_t next_pa = ent & PTE_ADDR_MASK;
++			tbl = (uint64_t *)(pool->va + (vm_offset_t)(next_pa - pool->pa));
++		}
++	}
++
++	uint32_t cm = (flags >> CSF_IFACE_CM_SHIFT) & CSF_IFACE_CM_MASK;
++	uint32_t attr_idx = (cm == CSF_IFACE_CM_CACHED) ? 0u : 1u;
++	uint64_t pte = (pa & PTE_ADDR_MASK) | PTE_PAGE | PTE_ATTRIDX(attr_idx) |
++	    PTE_AP_UNPRIV | PTE_SH_IS | PTE_AF;
++	if ((flags & CSF_IFACE_WR) == 0u) {
++		pte |= PTE_AP_RDONLY;
++	}
++	if ((flags & CSF_IFACE_EX) == 0u) {
++		pte |= PTE_XN;
++	}
++	tbl[i3] = pte;
++	return 0;
++}
++
++static int
++ansuz_gpu_boot_csf(vm_offset_t mali, uint32_t l2_pres)
++{
++	/* 1. Configure non-coherent protocol and power on L2 cache */
++	uint32_t coh_feat = g_rd32(mali, MALI_COHERENCY_FEATURES);
++	g_wr32(mali, MALI_COHERENCY_PROTOCOL, MALI_COHERENCY_NONE);
++	g_wr32(mali, MALI_L2_PWRON_LO, l2_pres);
++	uint32_t l2_ready = 0;
++	for (int i = 0; i < 100; i++) {
++		l2_ready = g_rd32(mali, MALI_L2_READY_LO);
++		if ((l2_ready & l2_pres) == l2_pres) {
++			break;
++		}
++		gpu_msleep(1);
++	}
++	printf("ANSUZ GPU: COH_FEAT=%08x L2_READY=%08x (want=%08x)\n", coh_feat, l2_ready, l2_pres);
++	if ((l2_ready & l2_pres) != l2_pres) {
++		return ETIMEDOUT;
++	}
++
++	/* 2. Read mali_csffw.bin from raw UFS firmware slot */
++	uint32_t fw_len = 0;
++	int err = sweet_ufs_read_fw(g_fw_blob, (uint32_t)sizeof(g_fw_blob), &fw_len);
++	if (err != 0) {
++		printf("ANSUZ GPU: sweet_ufs_read_fw failed err=%d\n", err);
++		return err;
++	}
++	if (fw_len < sizeof(struct csf_fw_hdr)) {
++		printf("ANSUZ GPU: fw too small (%u)\n", fw_len);
++		return EINVAL;
++	}
++	struct csf_fw_hdr hdr;
++	memcpy(&hdr, g_fw_blob, sizeof(hdr));
++	printf("ANSUZ GPU: FW loaded %u bytes magic=%08x ver=%u.%u hash=%08x hdr_sz=%u\n",
++	    fw_len, hdr.magic, hdr.major, hdr.minor, hdr.version_hash, hdr.size);
++	if (hdr.magic != CSF_FW_MAGIC || hdr.major != 0u || hdr.size > fw_len) {
++		printf("ANSUZ GPU: bad CSF firmware header\n");
++		return EINVAL;
++	}
++
++	/* 3. Allocate contiguous wired RAM for page tables (64 KiB) + firmware sections (1 MiB) */
++	const vm_size_t pt_bytes = 64u * 1024u;
++	const vm_size_t ram_bytes = 1024u * 1024u;
++	vm_offset_t pt_va = 0, ram_va = 0;
++	if (kmem_alloc_contig(kernel_map, &pt_va, pt_bytes, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
++	    kmem_alloc_contig(kernel_map, &ram_va, ram_bytes, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("ANSUZ GPU: kmem_alloc_contig failed\n");
++		return ENOMEM;
++	}
++	uint64_t pt_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)pt_va));
++	uint64_t ram_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)ram_va));
++	printf("ANSUZ GPU: pt_pa=0x%llx ram_pa=0x%llx\n", pt_pa, ram_pa);
++
++	struct mali_pt_pool pool = {
++		.va = pt_va,
++		.pa = pt_pa,
++		.used_pages = 0,
++		.max_pages = (uint32_t)(pt_bytes / GPU_PAGE_SIZE),
++	};
++	uint64_t *l0 = NULL;
++	uint64_t l0_pa = 0;
++	if (mali_pt_alloc_page(&pool, &l0, &l0_pa) != 0) {
++		return ENOMEM;
++	}
++
++	/* 4. Parse IFACE entries, load sections into ram_va, map into AS 0 page tables */
++	uint32_t ram_off = 0;
++	vm_offset_t shared_va = 0;
++	uint32_t shared_size = 0;
++	uint32_t mapped_secs = 0;
++	uint32_t off = (uint32_t)sizeof(struct csf_fw_hdr);
++	while (off + 4u <= hdr.size) {
++		uint32_t ehdr = *(uint32_t *)(g_fw_blob + off);
++		uint32_t etype = ehdr & 0xffu;
++		uint32_t esize = (ehdr >> 8) & 0xffu;
++		if (esize < 4u || off + esize > hdr.size) {
++			printf("ANSUZ GPU: malformed entry at off=%u esize=%u\n", off, esize);
++			return EINVAL;
++		}
++		if (etype == CSF_FW_ENTRY_IFACE && esize >= 4u + sizeof(struct csf_fw_section_hdr)) {
++			struct csf_fw_section_hdr sh;
++			memcpy(&sh, g_fw_blob + off + 4u, sizeof(sh));
++			if ((sh.flags & CSF_IFACE_PROT) == 0u && sh.va_end > sh.va_start) {
++				uint32_t sec_sz = sh.va_end - sh.va_start;
++				uint32_t data_sz = (sh.data_end > sh.data_start) ? (sh.data_end - sh.data_start) : 0u;
++				if (ram_off + sec_sz > ram_bytes || data_sz > sec_sz || sh.data_end > fw_len) {
++					printf("ANSUZ GPU: section overflow va=%08x..%08x\n", sh.va_start, sh.va_end);
++					return ENOMEM;
++				}
++				vm_offset_t dst_va = ram_va + ram_off;
++				uint64_t dst_pa = ram_pa + ram_off;
++				if (data_sz > 0u) {
++					memcpy((void *)dst_va, g_fw_blob + sh.data_start, data_sz);
++				}
++				for (uint32_t pg = 0; pg < sec_sz; pg += GPU_PAGE_SIZE) {
++					err = mali_pt_map_page(&pool, l0, (uint64_t)sh.va_start + pg,
++					    dst_pa + pg, sh.flags);
++					if (err != 0) {
++						printf("ANSUZ GPU: pt_map_page failed err=%d\n", err);
++						return err;
++					}
++				}
++				if (sh.va_start == CSF_MCU_SHARED_VA) {
++					shared_va = dst_va;
++					shared_size = sec_sz;
++				}
++				ram_off += sec_sz;
++				mapped_secs++;
++			}
++		}
++		off += esize;
++	}
++	printf("ANSUZ GPU: mapped %u sections (%u KiB RAM, %u PT pages) shared_va=%p\n",
++	    mapped_secs, ram_off >> 10, pool.used_pages, (void *)shared_va);
++	if (shared_va == 0) {
++		printf("ANSUZ GPU: missing CSF shared interface section\n");
++		return EINVAL;
++	}
++
++	/* Clean CPU D-cache to PoC so Mali MMU & MCU see page tables + firmware */
++	gpu_dcache_clean(ram_va, ram_off);
++	gpu_dcache_clean(pt_va, (size_t)pool.used_pages * GPU_PAGE_SIZE);
++
++	/* 5. Program Mali MMU AS 0 (AArch64 4K, 48-bit VA) */
++	uint32_t as0 = MALI_AS_BASE(0);
++	g_wr32(mali, as0 + MALI_AS_LOCKADDR_LO, 47u);
++	g_wr32(mali, as0 + MALI_AS_LOCKADDR_HI, 0u);
++	mali_as_cmd(mali, 0, MALI_AS_CMD_LOCK);
++	mali_as_cmd(mali, 0, MALI_AS_CMD_FLUSH_MEM);
++
++	g_wr32(mali, as0 + MALI_AS_TRANSTAB_LO, (uint32_t)l0_pa);
++	g_wr32(mali, as0 + MALI_AS_TRANSTAB_HI, (uint32_t)(l0_pa >> 32));
++	g_wr32(mali, as0 + MALI_AS_MEMATTR_LO, MALI_MEMATTR_LO);
++	g_wr32(mali, as0 + MALI_AS_MEMATTR_HI, MALI_MEMATTR_HI);
++	g_wr32(mali, as0 + MALI_AS_TRANSCFG_LO,
++	    MALI_TRANSCFG_AARCH64_4K | MALI_TRANSCFG_INA(55u - 48u) |
++	    MALI_TRANSCFG_PTW_WB | MALI_TRANSCFG_PTW_RA);
++	g_wr32(mali, as0 + MALI_AS_TRANSCFG_HI, 0u);
++	mali_as_cmd(mali, 0, MALI_AS_CMD_UPDATE);
++
++	/* 6. Clear interrupts (keep masked for polled mode) and start CSF MCU */
++	g_wr32(mali, MALI_GPU_INT_MASK, 0u);
++	g_wr32(mali, MALI_JOB_INT_MASK, 0u);
++	g_wr32(mali, MALI_MMU_INT_MASK, 0u);
++	g_wr32(mali, MALI_GPU_INT_CLEAR, 0xffffffffu);
++	g_wr32(mali, MALI_JOB_INT_CLEAR, 0xffffffffu);
++	g_wr32(mali, MALI_MMU_INT_CLEAR, 0xffffffffu);
++
++	g_wr32(mali, MALI_MCU_CONTROL, MALI_MCU_CTRL_AUTO);
++
++	uint32_t mcu_sts = 0, job_raw = 0, mmu_raw = 0, gpu_raw = 0;
++	for (int i = 0; i < 1000; i++) {
++		mcu_sts = g_rd32(mali, MALI_MCU_STATUS);
++		job_raw = g_rd32(mali, MALI_JOB_INT_RAWSTAT);
++		mmu_raw = g_rd32(mali, MALI_MMU_INT_RAWSTAT);
++		gpu_raw = g_rd32(mali, MALI_GPU_INT_RAWSTAT);
++		if ((job_raw & MALI_JOB_INT_GLOBAL_IF) != 0u ||
++		    mmu_raw != 0u ||
++		    mcu_sts == MALI_MCU_STS_HALT ||
++		    mcu_sts == MALI_MCU_STS_FATAL) {
++			break;
++		}
++		gpu_msleep(1);
++	}
++
++	uint32_t as0_fsts = g_rd32(mali, as0 + MALI_AS_FAULTSTATUS);
++	uint64_t as0_faddr = (uint64_t)g_rd32(mali, as0 + MALI_AS_FAULTADDR_LO) |
++	    ((uint64_t)g_rd32(mali, as0 + MALI_AS_FAULTADDR_HI) << 32);
++	printf("ANSUZ GPU: MCU boot: STATUS=%u JOB_RAW=%08x MMU_RAW=%08x GPU_RAW=%08x AS0_FAULT=%08x @ 0x%llx\n",
++	    mcu_sts, job_raw, mmu_raw, gpu_raw, as0_fsts, as0_faddr);
++
++	/* 7. Invalidate CPU D-cache on CSF Shared Interface (VA 0x04000000) and read GLB_CONTROL */
++	gpu_dcache_flush(shared_va, shared_size);
++	volatile uint32_t *glb = (volatile uint32_t *)shared_va;
++	uint32_t glb_ver   = glb[0];
++	uint32_t glb_feat  = glb[1];
++	uint32_t glb_in    = glb[2];
++	uint32_t glb_out   = glb[3];
++	uint32_t glb_gnum  = glb[4];
++	uint32_t glb_gstr  = glb[5];
++	printf("ANSUZ GPU: CSF GLB_VERSION=%u.%u.%u (0x%08x) FEAT=%08x IN=%08x OUT=%08x GROUPS=%u STRIDE=0x%x\n",
++	    glb_ver >> 24, (glb_ver >> 16) & 0xffu, glb_ver & 0xffffu,
++	    glb_ver, glb_feat, glb_in, glb_out, glb_gnum, glb_gstr);
++	return (glb_ver != 0u) ? 0 : EIO;
 +}
 +
 +int
@@ -202,15 +651,21 @@ Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1: GPUEB Mailbox 0 power-on + GP
 +	uint32_t til_feat = g_rd32(mali, MALI_TILER_FEATURES);
 +	uint32_t mem_feat = g_rd32(mali, MALI_MEM_FEATURES);
 +	uint32_t mmu_feat = g_rd32(mali, MALI_MMU_FEATURES);
++	uint32_t as_pres  = g_rd32(mali, MALI_AS_PRESENT);
++	uint32_t csf_id   = g_rd32(mali, MALI_CSF_ID);
 +	uint32_t sh_pres  = g_rd32(mali, MALI_SHADER_PRESENT_LO);
 +	uint32_t l2_pres  = g_rd32(mali, MALI_L2_PRESENT_LO);
 +	uint32_t mcu_sts  = g_rd32(mali, MALI_MCU_STATUS);
 +
 +	printf("ANSUZ GPU: MALI GPU_ID=%08x L2=%08x TILER=%08x MEM=%08x MMU=%08x\n",
 +	    gpu_id, l2_feat, til_feat, mem_feat, mmu_feat);
-+	printf("ANSUZ GPU: SHADER_PRESENT=%08x L2_PRESENT=%08x MCU_STATUS=%08x\n",
-+	    sh_pres, l2_pres, mcu_sts);
-+	return 0;
++	printf("ANSUZ GPU: SHADER=%08x L2=%08x AS=%08x CSF_ID=%08x MCU_STATUS=%08x\n",
++	    sh_pres, l2_pres, as_pres, csf_id, mcu_sts);
++
++	if (gpu_id == 0u || gpu_id == 0xffffffffu || l2_pres == 0u) {
++		return ENXIO;
++	}
++	return ansuz_gpu_boot_csf(mali, l2_pres);
 +}
 +
 +static void
