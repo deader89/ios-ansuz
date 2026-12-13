@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Patch open-mapple/mapple_gpu_mali for Mali-G615 MC2 (Panthor CSF) on ios-ansuz."""
+import os
+import sys
+
+ROOT = os.path.abspath(sys.argv[1])
+
+
+def patch_file(rel, old, new):
+    p = os.path.join(ROOT, rel)
+    s = open(p, "r").read()
+    if new in s:
+        print(f"already patched: {rel}")
+        return
+    assert old in s, f"pattern not found in {rel}:\n{old}"
+    open(p, "w").write(s.replace(old, new, 1))
+    print(f"patched: {rel}")
+
+
+# 1. vgpu/vgpu.h: expose vgpu_raw_ioctl() for Panthor CSF selectors
+patch_file(
+    "vgpu/vgpu.h",
+    "int vgpu_ioctl(int fd, enum vgpu_selector sel, void *arg);",
+    "int vgpu_ioctl(int fd, enum vgpu_selector sel, void *arg);\n"
+    "int vgpu_raw_ioctl(int fd, uint32_t sel, void *arg, size_t size);",
+)
+
+# 2. vgpu/vgpu.c: implement vgpu_raw_ioctl()
+patch_file(
+    "vgpu/vgpu.c",
+    "void *vgpu_mmap(int fd, uint64_t token, size_t size)",
+    "int vgpu_raw_ioctl(int fd, uint32_t sel, void *arg, size_t size)\n"
+    "{\n"
+    "    void *conn = lookup(fd);\n"
+    "    if (!conn) return -EBADF;\n"
+    "    return backend()->ioctl(conn, (enum vgpu_selector)sel, arg, size);\n"
+    "}\n\n"
+    "void *vgpu_mmap(int fd, uint64_t token, size_t size)",
+)
+
+# 3. libdrm-xnu/src/xf86drm_xnu.c: support Panthor CSF when kernel reports name=="panthor"
+patch_file(
+    "libdrm-xnu/src/xf86drm_xnu.c",
+    '#include "libdrm/panfrost_drm.h"',
+    '#include "libdrm/panfrost_drm.h"\n#include "libdrm/panthor_drm.h"\n\n'
+    "/* Ansuz Mali-G615 MC2 Panthor CSF selector IDs (matches iokit/Kernel/arm/AnsuzGPU.h) */\n"
+    "enum ansuz_panthor_sel {\n"
+    "    AP_SEL_GET_VERSION = 0, AP_SEL_DEV_QUERY, AP_SEL_VM_CREATE, AP_SEL_VM_DESTROY,\n"
+    "    AP_SEL_VM_BIND, AP_SEL_VM_GET_STATE, AP_SEL_BO_CREATE, AP_SEL_BO_MMAP_OFFSET,\n"
+    "    AP_SEL_GEM_CLOSE, AP_SEL_GROUP_CREATE, AP_SEL_GROUP_DESTROY, AP_SEL_GROUP_SUBMIT,\n"
+    "    AP_SEL_GROUP_GET_STATE, AP_SEL_TILER_HEAP_CREATE, AP_SEL_TILER_HEAP_DESTROY,\n"
+    "    AP_SEL_BO_SYNC, AP_SEL_IMPORT_IOSURFACE, AP_SEL_SYNCOBJ_CREATE, AP_SEL_SYNCOBJ_DESTROY,\n"
+    "    AP_SEL_SYNCOBJ_WAIT, AP_SEL_SYNCOBJ_RESET, AP_SEL_SYNCOBJ_SIGNAL, AP_SEL_SYNCOBJ_TRANSFER,\n"
+    "};\n"
+    "static int g_is_panthor = -1;\n"
+    "static bool is_panthor_fd(int fd) {\n"
+    "    if (g_is_panthor < 0) {\n"
+    "        struct vgpu_version v = {0};\n"
+    "        if (vgpu_ioctl(fd, VGPU_SEL_GET_VERSION, &v) == 0)\n"
+    "            g_is_panthor = (strcmp(v.name, \"panthor\") == 0) ? 1 : 0;\n"
+    "    }\n"
+    "    return g_is_panthor == 1;\n"
+    "}",
+)
+
+patch_file(
+    "libdrm-xnu/src/xf86drm_xnu.c",
+    "int drmIoctl(int fd, unsigned long request, void *arg)\n{\n    enum vgpu_selector sel;",
+    "int drmIoctl(int fd, unsigned long request, void *arg)\n{\n"
+    "    if (is_panthor_fd(fd)) {\n"
+    "        uint32_t psel = 0xffffffffu;\n"
+    "        size_t psz = 0;\n"
+    "        switch (request) {\n"
+    "        case DRM_IOCTL_PANTHOR_DEV_QUERY:          psel = AP_SEL_DEV_QUERY;          psz = sizeof(struct drm_panthor_dev_query); break;\n"
+    "        case DRM_IOCTL_PANTHOR_VM_CREATE:          psel = AP_SEL_VM_CREATE;          psz = sizeof(struct drm_panthor_vm_create); break;\n"
+    "        case DRM_IOCTL_PANTHOR_VM_DESTROY:         psel = AP_SEL_VM_DESTROY;         psz = sizeof(struct drm_panthor_vm_destroy); break;\n"
+    "        case DRM_IOCTL_PANTHOR_VM_BIND:            psel = AP_SEL_VM_BIND;            psz = sizeof(struct drm_panthor_vm_bind); break;\n"
+    "        case DRM_IOCTL_PANTHOR_VM_GET_STATE:       psel = AP_SEL_VM_GET_STATE;       psz = sizeof(struct drm_panthor_vm_get_state); break;\n"
+    "        case DRM_IOCTL_PANTHOR_BO_CREATE:          psel = AP_SEL_BO_CREATE;          psz = sizeof(struct drm_panthor_bo_create); break;\n"
+    "        case DRM_IOCTL_PANTHOR_BO_MMAP_OFFSET:     psel = AP_SEL_BO_MMAP_OFFSET;     psz = sizeof(struct drm_panthor_bo_mmap_offset); break;\n"
+    "        case DRM_IOCTL_GEM_CLOSE:                  psel = AP_SEL_GEM_CLOSE;          psz = sizeof(struct drm_gem_close); break;\n"
+    "        case DRM_IOCTL_PANTHOR_GROUP_CREATE:       psel = AP_SEL_GROUP_CREATE;       psz = sizeof(struct drm_panthor_group_create); break;\n"
+    "        case DRM_IOCTL_PANTHOR_GROUP_DESTROY:      psel = AP_SEL_GROUP_DESTROY;      psz = sizeof(struct drm_panthor_group_destroy); break;\n"
+    "        case DRM_IOCTL_PANTHOR_GROUP_SUBMIT:       psel = AP_SEL_GROUP_SUBMIT;       psz = sizeof(struct drm_panthor_group_submit); break;\n"
+    "        case DRM_IOCTL_PANTHOR_GROUP_GET_STATE:    psel = AP_SEL_GROUP_GET_STATE;    psz = sizeof(struct drm_panthor_group_get_state); break;\n"
+    "        case DRM_IOCTL_PANTHOR_TILER_HEAP_CREATE:  psel = AP_SEL_TILER_HEAP_CREATE;  psz = sizeof(struct drm_panthor_tiler_heap_create); break;\n"
+    "        case DRM_IOCTL_PANTHOR_TILER_HEAP_DESTROY: psel = AP_SEL_TILER_HEAP_DESTROY; psz = sizeof(struct drm_panthor_tiler_heap_destroy); break;\n"
+    "        case DRM_IOCTL_PANTHOR_BO_SYNC:            psel = AP_SEL_BO_SYNC;            psz = sizeof(struct drm_panthor_bo_sync); break;\n"
+    "        case DRM_IOCTL_SYNCOBJ_CREATE:             psel = AP_SEL_SYNCOBJ_CREATE;     psz = sizeof(struct drm_syncobj_create); break;\n"
+    "        case DRM_IOCTL_SYNCOBJ_DESTROY:            psel = AP_SEL_SYNCOBJ_DESTROY;    psz = sizeof(struct drm_syncobj_destroy); break;\n"
+    "        case DRM_IOCTL_SYNCOBJ_WAIT:               psel = AP_SEL_SYNCOBJ_WAIT;       psz = sizeof(struct drm_syncobj_wait); break;\n"
+    "        case DRM_IOCTL_SYNCOBJ_RESET:              psel = AP_SEL_SYNCOBJ_RESET;      psz = sizeof(struct drm_syncobj_array); break;\n"
+    "        case DRM_IOCTL_SYNCOBJ_SIGNAL:             psel = AP_SEL_SYNCOBJ_SIGNAL;     psz = sizeof(struct drm_syncobj_array); break;\n"
+    "        case DRM_IOCTL_PANTHOR_BO_SET_LABEL:       return 0;\n"
+    "        case DRM_IOCTL_PANTHOR_SET_USER_MMIO_OFFSET: return 0;\n"
+    "        default: errno = ENOSYS; return -1;\n"
+    "        }\n"
+    "        if (psel == AP_SEL_GEM_CLOSE) {\n"
+    "            map_cache_drop(fd, ((struct drm_gem_close *)arg)->handle);\n"
+    "            bo_forget(fd, ((struct drm_gem_close *)arg)->handle);\n"
+    "        }\n"
+    "        int pr = vgpu_raw_ioctl(fd, psel, arg, psz);\n"
+    "        return ret_errno(pr);\n"
+    "    }\n"
+    "    enum vgpu_selector sel;",
+)
+
+patch_file(
+    "libdrm-xnu/src/xf86drm_xnu.c",
+    '    d->version_major = 1;\n    d->version_minor = 5;\n    d->version_patchlevel = 0;\n    d->name = strdup("panfrost");',
+    '    bool pt = (strcmp(v.name, "panthor") == 0);\n'
+    '    g_is_panthor = pt ? 1 : 0;\n'
+    '    d->version_major = 1;\n'
+    '    d->version_minor = pt ? 4 : 5;\n'
+    '    d->version_patchlevel = 0;\n'
+    '    d->name = strdup(pt ? "panthor" : "panfrost");',
+)
+
+# 4. Also route drmCloseBufferHandle and drmPrimeFDToHandle (IOSurface import) in Panthor mode
+patch_file(
+    "libdrm-xnu/src/xf86drm_xnu.c",
+    "    int r = vgpu_ioctl(fd, VGPU_SEL_GEM_CLOSE, &c);",
+    "    int r = is_panthor_fd(fd)\n"
+    "        ? vgpu_raw_ioctl(fd, AP_SEL_GEM_CLOSE, &c, sizeof c)\n"
+    "        : vgpu_ioctl(fd, VGPU_SEL_GEM_CLOSE, &c);",
+)
+
+patch_file(
+    "libdrm-xnu/src/xf86drm_xnu.c",
+    "    struct vgpu_import_iosurface im = { .surface_id = sf.surface, .plane = sf.plane };\n"
+    "    flush_fd(fd);\n"
+    "    int r = vgpu_ioctl(fd, VGPU_SEL_IMPORT_IOSURFACE, &im);",
+    "    if (is_panthor_fd(fd)) {\n"
+    "        struct { uint32_t surface_id, plane, handle, pad; uint64_t size; } pim = { sf.surface, sf.plane, 0, 0, 0 };\n"
+    "        int pr = vgpu_raw_ioctl(fd, AP_SEL_IMPORT_IOSURFACE, &pim, sizeof pim);\n"
+    "        if (pr) { errno = -pr; return pr; }\n"
+    "        pthread_mutex_lock(&g_bo_lock);\n"
+    "        BOInfo *b = bo_info(fd, pim.handle, true);\n"
+    "        if (b) { b->in_page = 0; b->surface = sf.surface; b->plane = sf.plane; }\n"
+    "        pthread_mutex_unlock(&g_bo_lock);\n"
+    "        *handle = pim.handle;\n"
+    "        return 0;\n"
+    "    }\n"
+    "    struct vgpu_import_iosurface im = { .surface_id = sf.surface, .plane = sf.plane };\n"
+    "    flush_fd(fd);\n"
+    "    int r = vgpu_ioctl(fd, VGPU_SEL_IMPORT_IOSURFACE, &im);",
+)
+
+# 5. Add Mesa 26.2.6 patch for panthor_kmod.c FLUSH_ID MMIO mapping via drmMap/drmUnmap on Apple/XNU
+mesa_patch = os.path.join(ROOT, "mesa/patches/0010-panthor-xnu-flush-id-map.patch")
+open(mesa_patch, "w").write(
+    """XNU: map Panthor LATEST_FLUSH_ID MMIO page via drmMap/drmUnmap instead of os_mmap on device fd.
+diff --git a/src/panfrost/lib/kmod/panthor_kmod.c b/src/panfrost/lib/kmod/panthor_kmod.c
+--- a/src/panfrost/lib/kmod/panthor_kmod.c
++++ b/src/panfrost/lib/kmod/panthor_kmod.c
+@@ -301,8 +301,16 @@ panthor_kmod_dev_create(int fd, uint32_t flags,
+       }
+    }
+ 
++#ifdef __APPLE__
++   {
++      drmAddress addr = NULL;
++      panthor_dev->flush_id =
++         drmMap(fd, 0x20000u, getpagesize(), &addr) ? MAP_FAILED : addr;
++   }
++#else
+    panthor_dev->flush_id = os_mmap(0, getpagesize(), PROT_READ, MAP_SHARED, fd,
+                                    DRM_PANTHOR_USER_FLUSH_ID_MMIO_OFFSET);
++#endif
+    if (panthor_dev->flush_id == MAP_FAILED) {
+       mesa_loge("failed to mmap the LATEST_FLUSH_ID register (err=%d)", errno);
+       goto err_free_dev;
+@@ -347,7 +355,11 @@ panthor_kmod_dev_destroy(struct pan_kmod_dev *dev)
+    struct panthor_kmod_dev *panthor_dev =
+       container_of(dev, struct panthor_kmod_dev, base);
+ 
++#ifdef __APPLE__
++   drmUnmap(panthor_dev->flush_id, getpagesize());
++#else
+    os_munmap(panthor_dev->flush_id, getpagesize());
++#endif
+    pan_kmod_dev_cleanup(dev);
+    pan_kmod_free(dev->allocator, panthor_dev);
+ }
+"""
+)
+print(f"wrote: {mesa_patch}")

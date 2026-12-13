@@ -1,0 +1,51 @@
+name: metal-driver
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'gpu-mali-panthor/**'
+      - '.github/workflows/metal-driver.yml'
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode & verify iOS SDK
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.app/Contents/Developer 2>/dev/null || true
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Install build dependencies
+        run: |
+          brew install llvm spirv-llvm-translator spirv-tools zstd pkgconf ccache
+
+      - name: Clone open-mapple/mapple_gpu_mali
+        run: |
+          git clone --depth 1 https://github.com/open-mapple/mapple_gpu_mali.git mapple_gpu_mali
+
+      - name: Apply Ansuz Mali-G615 (Panthor CSF) patches
+        run: |
+          python3 gpu-mali-panthor/apply-panthor.py mapple_gpu_mali
+
+      - name: Build MappleMTLDriver.bundle & vmprobe for iOS 16 arm64
+        env:
+          JOBS: "4"
+          MAPPLE_CCACHE: "ccache"
+        run: |
+          cd mapple_gpu_mali
+          bash ios/build.sh all
+          ls -la ios/out/
+
+      - name: Upload MappleMTLDriver.bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ansuz-metal-driver
+          path: |
+            mapple_gpu_mali/ios/out/MappleMTLDriver.bundle
+            mapple_gpu_mali/ios/out/vmprobe
+            mapple_gpu_mali/ios/out/vctl
+          if-no-files-found: warn
