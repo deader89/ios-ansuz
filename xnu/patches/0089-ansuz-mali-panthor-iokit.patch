@@ -352,7 +352,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +#endif /* _ANSUZ_GPU_H */
 --- /dev/null
 +++ b/iokit/Kernel/arm/AnsuzGPU.cpp
-@@ -0,0 +1,1788 @@
+@@ -0,0 +1,1819 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   MappleGPUAccelerator (IOAcceleratorES) — Mali-G615 MC2 Panthor CSF Driver
@@ -1657,6 +1657,15 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +	fState->bos[slot].flags = 0;
 +	a->handle = slot + 1u;
 +	a->size = fState->bos[slot].size;
++	{
++		static uint32_t impLog = 0;
++		if (impLog < 8u) {
++			impLog++;
++			IOLog("ANSUZ GPU: IMPORT_IOSURFACE id=%u handle=%u sz=%llu kva=0x%lx\n",
++			    a->surface_id, a->handle, (unsigned long long)a->size,
++			    (unsigned long)s->kernelAddress());
++		}
++	}
 +	return kIOReturnSuccess;
 +}
 +
@@ -1966,16 +1975,22 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +			instrs[4] = (3ull << 56) | (1ull << 16);
 +			/* 5: CALL rAddr, rVal */
 +			instrs[5] = (32ull << 56) | (rAddr << 40) | (rVal << 32);
-+			/* 6: MOV48 rAddr, syncGpuVa */
-+			instrs[6] = (1ull << 56) | (rAddr << 48) | (qu->syncGpuVa & 0xffffffffffffull);
-+			/* 7: MOV48 rVal, #1 */
-+			instrs[7] = (1ull << 56) | (rVal << 48) | 1ull;
-+			/* 8: WAIT(all) */
-+			instrs[8] = (3ull << 56) | (0xffull << 16);
-+			/* 9: SYNC_ADD64.sys rAddr, rVal */
-+			instrs[9] = (51ull << 56) | (rAddr << 40) | (rVal << 32) | 1ull;
-+			/* 10: ERROR_BARRIER */
-+			instrs[10] = (47ull << 56);
++			/* 6: WAIT(all) — wait for fragment/compute/tiler jobs */
++			instrs[6] = (3ull << 56) | (0xffull << 16);
++			/* 7: MOV32 rVal, #0 (unconditional flush) */
++			instrs[7] = (2ull << 56) | (rVal << 48) | 0ull;
++			/* 8: FLUSH_CACHE2.clean_inv_all.no_wait.signal(0) rVal — flush GPU L2 to DRAM! */
++			instrs[8] = (36ull << 56) | (rVal << 40) | 0x233ull;
++			/* 9: WAIT(0) — wait for GPU L2 flush to finish before signaling CPU */
++			instrs[9] = (3ull << 56) | (1ull << 16);
++			/* 10: MOV48 rAddr, syncGpuVa */
++			instrs[10] = (1ull << 56) | (rAddr << 48) | (qu->syncGpuVa & 0xffffffffffffull);
++			/* 11: MOV48 rVal, #1 */
++			instrs[11] = (1ull << 56) | (rVal << 48) | 1ull;
++			/* 12: SYNC_ADD64.sys rAddr, rVal */
++			instrs[12] = (51ull << 56) | (rAddr << 40) | (rVal << 32) | 1ull;
++			/* 13: ERROR_BARRIER */
++			instrs[13] = (47ull << 56);
 +
 +			uint64_t ringMask = (uint64_t)qu->ringSize - 1ull;
 +			uint8_t *ringBase = (uint8_t *)qu->ringMD->getBytesNoCopy();
@@ -1983,9 +1998,17 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +			memcpy(ringBase + off, instrs, sizeof(instrs));
 +			m_dcache_clean((vm_offset_t)(ringBase + off), sizeof(instrs));
 +
-+			/* Clean all client BOs to DRAM so non-coherent Mali-G615 reads fresh streams/shaders */
++			/* Clean all client BOs (including imported IOSurfaces) to DRAM */
 +			for (uint32_t b = 0; b < kMaxBOs; b++) {
-+				if (fState->bos[b].used && fState->bos[b].mem != NULL) {
++				if (!fState->bos[b].used) {
++					continue;
++				}
++				if (fState->bos[b].surface != NULL) {
++					uintptr_t kva = fState->bos[b].surface->kernelAddress();
++					if (kva != 0) {
++						m_dcache_clean((vm_offset_t)kva, (size_t)fState->bos[b].size);
++					}
++				} else if (fState->bos[b].mem != NULL) {
 +					IOBufferMemoryDescriptor *bmd = OSDynamicCast(IOBufferMemoryDescriptor, fState->bos[b].mem);
 +					if (bmd != NULL) {
 +						m_dcache_clean((vm_offset_t)bmd->getBytesNoCopy(), (size_t)fState->bos[b].size);
@@ -2000,8 +2023,8 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +			m_wr32(hw->doorbells, (uint32_t)qu->doorbell * 0x10000u, 1u);
 +
 +			static uint32_t sSubmitLogs = 0;
-+			if (sSubmitLogs < 10u) {
-+				sSubmitLogs++;
++			sSubmitLogs++;
++			if (sSubmitLogs <= 20u || (sSubmitLogs % 50u) == 0u) {
 +				IOLog("ANSUZ GPU: GROUP_SUBMIT #%u csg=%d q=%u stream=0x%llx sz=%u\n",
 +				    sSubmitLogs, g->csgSlot, qs.queue_index, qs.stream_addr, qs.stream_size);
 +			}
@@ -2018,7 +2041,15 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +			}
 +			if (ok) {
 +				for (uint32_t b = 0; b < kMaxBOs; b++) {
-+					if (fState->bos[b].used && fState->bos[b].mem != NULL) {
++					if (!fState->bos[b].used) {
++						continue;
++					}
++					if (fState->bos[b].surface != NULL) {
++						uintptr_t kva = fState->bos[b].surface->kernelAddress();
++						if (kva != 0) {
++							m_dcache_flush((vm_offset_t)kva, (size_t)fState->bos[b].size);
++						}
++					} else if (fState->bos[b].mem != NULL) {
 +						IOBufferMemoryDescriptor *bmd = OSDynamicCast(IOBufferMemoryDescriptor, fState->bos[b].mem);
 +						if (bmd != NULL) {
 +							m_dcache_flush((vm_offset_t)bmd->getBytesNoCopy(), (size_t)fState->bos[b].size);
