@@ -1,0 +1,221 @@
+From: ios-ansuz
+Subject: [PATCH] Add MT6878 Mali-G615 MC2 Phase 1: GPUEB Mailbox 0 power-on + GPU_ID probe
+
+- Adds bsd/dev/ansuz_gpu.c implementing MT6878 GPUEB Mailbox 0 IPI
+  (IPI_ID_GPUFREQ, pin 1, CMD_POWER_CONTROL=6, CMD_ACTIVE_SLEEP_CONTROL=7)
+- Powers on Mali-G615 MC2 (0x13000000) via GPUEB and probes GPU_ID,
+  L2/TILER/MEM/MMU features, SHADER_PRESENT, L2_PRESENT, and MCU_STATUS
+- Gated on boot-arg ansuz_gpu=1 (default 0 for safe boot); can also be
+  triggered live from the USB debug console ('gpu' command)
+
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -113,6 +113,7 @@
+ bsd/dev/sweet_usb.c			standard
+ bsd/dev/ansuz_touch.c			standard
+ bsd/dev/ansuz_usb.c			standard
++bsd/dev/ansuz_gpu.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -669,6 +669,8 @@
+ 		ansuz_touch_init();
+ 		extern void ansuz_usb_init(void);
+ 		ansuz_usb_init();
++		extern void ansuz_gpu_init(void);
++		ansuz_gpu_init();
+ 	}
+ 	return 0;
+ }
+--- /dev/null
++++ b/bsd/dev/ansuz_gpu.c
+@@ -0,0 +1,187 @@
++/*
++ * Volla Phone Plinius Plus (ansuz / MT6878):
++ *   Mali-G615 MC2 (Valhall Gen 4 / CSF) Phase 1:
++ *   - Power on GPU via MT6878 GPUEB Mailbox 0 (IPI_ID_GPUFREQ, pin 1)
++ *   - Probe Mali CSF registers at 0x13000000 (GPU_ID, features, SHADER_PRESENT, MCU_STATUS)
++ *
++ * Enable at boot with boot-arg ansuz_gpu=1, or call ansuz_gpu_probe() live.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++
++void ansuz_gpu_init(void);
++int ansuz_gpu_probe(void);
++
++/* MT6878 GPUEB Mailbox 0 (from live_fdt.dtb) */
++#define GPUEB_MBOX_PAGE_PA       0x13c3f000ULL
++#define GPUEB_GPR_OFF            0x0d1cu /* 0x13c3fd1c */
++#define GPUEB_MBOX0_OFF          0x0d80u /* 0x13c3fd80, size 0x280 */
++#define GPUEB_IPI_SEND_OFF       (GPUEB_MBOX0_OFF + 4u * 4u)   /* pin 1: 8 words */
++#define GPUEB_IPI_RECV_OFF       (GPUEB_MBOX0_OFF + 58u * 4u)  /* pin 1: 8 words */
++
++#define GPUEB_CTRL_PAGE_PA       0x13c62000ULL
++#define GPUEB_MBOX0_SEND_OFF     0x0000u /* 0x13c62000 */
++#define GPUEB_MBOX0_SET_OFF      0x0004u /* 0x13c62004 */
++#define GPUEB_MBOX0_CLR_OFF      0x0074u /* 0x13c62074 */
++#define GPUEB_MBOX0_RECV_OFF     0x0078u /* 0x13c62078 */
++
++#define GPUEB_PIN_GPUFREQ_BIT    (1u << 1)
++#define GPUFREQ_IPI_MAGIC        0xBABADADAu
++#define CMD_POWER_CONTROL        6u
++#define CMD_ACTIVE_SLEEP_CONTROL 7u
++
++/* Mali-G615 MC2 CSF MMIO (from live_fdt.dtb) */
++#define MALI_GPU_PA              0x13000000ULL
++#define MALI_GPU_SIZE            0x10000u
++#define MALI_GPU_ID              0x0000u
++#define MALI_L2_FEATURES         0x0004u
++#define MALI_TILER_FEATURES      0x000Cu
++#define MALI_MEM_FEATURES        0x0010u
++#define MALI_MMU_FEATURES        0x0014u
++#define MALI_SHADER_PRESENT_LO   0x0100u
++#define MALI_TILER_PRESENT_LO    0x0110u
++#define MALI_L2_PRESENT_LO       0x0120u
++#define MALI_MCU_CONTROL         0x0700u
++#define MALI_MCU_STATUS          0x0704u
++
++static int g_gpu_chan;
++
++static inline uint32_t
++g_rd32(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++static inline void
++g_wr32(vm_offset_t base, uint32_t off, uint32_t val)
++{
++	*(volatile uint32_t *)(base + off) = val;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static void
++gpu_msleep(uint32_t ms)
++{
++	uint64_t dl;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &dl);
++	assert_wait_deadline((event_t)&g_gpu_chan, THREAD_UNINT, dl);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static int
++gpueb_send_cmd(vm_offset_t mbox, vm_offset_t ctrl, uint32_t cmd_id,
++    uint32_t target, uint32_t arg0, uint32_t *ret_val)
++{
++	uint32_t pkt[8] = {
++		GPUFREQ_IPI_MAGIC,
++		cmd_id,
++		target,
++		arg0,
++		0, 0, 0, 0
++	};
++
++	/* Clear any stale recv bit for pin 1 */
++	if (g_rd32(ctrl, GPUEB_MBOX0_RECV_OFF) & GPUEB_PIN_GPUFREQ_BIT) {
++		g_wr32(ctrl, GPUEB_MBOX0_CLR_OFF, GPUEB_PIN_GPUFREQ_BIT);
++	}
++
++	/* Write 8-word payload into send slot */
++	for (uint32_t i = 0; i < 8u; i++) {
++		g_wr32(mbox, GPUEB_IPI_SEND_OFF + i * 4u, pkt[i]);
++	}
++
++	/* Ring GPUEB doorbell for pin 1 */
++	g_wr32(ctrl, GPUEB_MBOX0_SET_OFF, GPUEB_PIN_GPUFREQ_BIT);
++
++	/* Poll for reply (up to 500 ms) */
++	for (int i = 0; i < 500; i++) {
++		if (g_rd32(ctrl, GPUEB_MBOX0_RECV_OFF) & GPUEB_PIN_GPUFREQ_BIT) {
++			uint32_t r0 = g_rd32(mbox, GPUEB_IPI_RECV_OFF + 0u);
++			uint32_t r1 = g_rd32(mbox, GPUEB_IPI_RECV_OFF + 4u);
++			uint32_t r2 = g_rd32(mbox, GPUEB_IPI_RECV_OFF + 8u);
++			uint32_t r3 = g_rd32(mbox, GPUEB_IPI_RECV_OFF + 12u);
++			g_wr32(ctrl, GPUEB_MBOX0_CLR_OFF, GPUEB_PIN_GPUFREQ_BIT);
++			printf("ANSUZ GPU: GPUEB cmd=%u reply: magic=%08x cmd=%u target=%u ret=%d\n",
++			    cmd_id, r0, r1, r2, (int)r3);
++			if (ret_val != NULL) {
++				*ret_val = r3;
++			}
++			return 0;
++		}
++		gpu_msleep(1);
++	}
++	printf("ANSUZ GPU: GPUEB cmd=%u timeout (send=%08x recv=%08x)\n",
++	    cmd_id, g_rd32(ctrl, GPUEB_MBOX0_SEND_OFF), g_rd32(ctrl, GPUEB_MBOX0_RECV_OFF));
++	return ETIMEDOUT;
++}
++
++int
++ansuz_gpu_probe(void)
++{
++	vm_offset_t mbox = ml_io_map(GPUEB_MBOX_PAGE_PA, 0x1000u);
++	vm_offset_t ctrl = ml_io_map(GPUEB_CTRL_PAGE_PA, 0x1000u);
++	vm_offset_t mali = ml_io_map(MALI_GPU_PA, MALI_GPU_SIZE);
++	if (mbox == 0 || ctrl == 0 || mali == 0) {
++		printf("ANSUZ GPU: ml_io_map failed\n");
++		return ENOMEM;
++	}
++
++	printf("ANSUZ GPU: GPUEB GPR0=%08x GPR1=%08x send=%08x recv=%08x\n",
++	    g_rd32(mbox, GPUEB_GPR_OFF),
++	    g_rd32(mbox, GPUEB_GPR_OFF + 4u),
++	    g_rd32(ctrl, GPUEB_MBOX0_SEND_OFF),
++	    g_rd32(ctrl, GPUEB_MBOX0_RECV_OFF));
++
++	uint32_t ret = 0xFFFFFFFFu;
++	if (gpueb_send_cmd(mbox, ctrl, CMD_POWER_CONTROL, 0u, 1u, &ret) != 0) {
++		return ETIMEDOUT;
++	}
++	(void)gpueb_send_cmd(mbox, ctrl, CMD_ACTIVE_SLEEP_CONTROL, 0u, 1u, NULL);
++	gpu_msleep(5);
++
++	uint32_t gpu_id   = g_rd32(mali, MALI_GPU_ID);
++	uint32_t l2_feat  = g_rd32(mali, MALI_L2_FEATURES);
++	uint32_t til_feat = g_rd32(mali, MALI_TILER_FEATURES);
++	uint32_t mem_feat = g_rd32(mali, MALI_MEM_FEATURES);
++	uint32_t mmu_feat = g_rd32(mali, MALI_MMU_FEATURES);
++	uint32_t sh_pres  = g_rd32(mali, MALI_SHADER_PRESENT_LO);
++	uint32_t l2_pres  = g_rd32(mali, MALI_L2_PRESENT_LO);
++	uint32_t mcu_sts  = g_rd32(mali, MALI_MCU_STATUS);
++
++	printf("ANSUZ GPU: MALI GPU_ID=%08x L2=%08x TILER=%08x MEM=%08x MMU=%08x\n",
++	    gpu_id, l2_feat, til_feat, mem_feat, mmu_feat);
++	printf("ANSUZ GPU: SHADER_PRESENT=%08x L2_PRESENT=%08x MCU_STATUS=%08x\n",
++	    sh_pres, l2_pres, mcu_sts);
++	return 0;
++}
++
++static void
++ansuz_gpu_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	gpu_msleep(1000);
++	(void)ansuz_gpu_probe();
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++void
++ansuz_gpu_init(void)
++{
++	uint32_t en = 0;
++	PE_parse_boot_argn("ansuz_gpu", &en, sizeof(en));
++	if (en == 0) {
++		return;
++	}
++	thread_t th = THREAD_NULL;
++	kern_return_t kr = kernel_thread_start(ansuz_gpu_thread, NULL, &th);
++	if (kr == KERN_SUCCESS && th != THREAD_NULL) {
++		thread_deallocate(th);
++	}
++}

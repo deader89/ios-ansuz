@@ -44,7 +44,7 @@ Subject: [PATCH] Add MT6878 MTU3 USB 2.0 CDC-ACM debug console + clear Orange St
  
 --- /dev/null
 +++ b/bsd/dev/ansuz_usb.c
-@@ -0,0 +1,764 @@
+@@ -0,0 +1,769 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   Polled MediaTek MTU3 USB 2.0 High-Speed CDC-ACM Serial Debug Console
@@ -412,6 +412,11 @@ Subject: [PATCH] Add MT6878 MTU3 USB 2.0 CDC-ACM debug console + clear Orange St
 +		} else {
 +			txq_puts("usage: wr <phys_hex> <val_hex>\r\n");
 +		}
++	} else if (strcmp(line, "gpu") == 0) {
++		extern int ansuz_gpu_probe(void);
++		int gr = ansuz_gpu_probe();
++		snprintf(out, sizeof(out), "gpu probe rc=%d (see 'tail' for details)\r\n", gr);
++		txq_puts(out);
 +	} else if (strcmp(line, "reboot") == 0) {
 +		txq_puts("rebooting...\r\n");
 +		if (g_usb.toprgu != 0) {
