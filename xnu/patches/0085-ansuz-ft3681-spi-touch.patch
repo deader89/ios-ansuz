@@ -34,7 +34,7 @@ Subject: [PATCH] Add MT6878 SPMI (MT6369 VTP power), FT3681 SPI touch, GPIO butt
  
 --- /dev/null
 +++ b/bsd/dev/ansuz_touch.c
-@@ -0,0 +1,457 @@
+@@ -0,0 +1,458 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   - MT6878 PMIF-SPMI (0x1cc04000) to power on MT6369 VTP LDO (FT3681 VDD)
@@ -422,12 +422,13 @@ Subject: [PATCH] Add MT6878 SPMI (MT6369 VTP power), FT3681 SPI touch, GPIO butt
 +			static bool bat_logged = false;
 +			if (++bat_ticks >= 250u) {
 +				bat_ticks = 0;
-+				(void)spmi_write8(MT6363_SID, 0x1108u, 0x01u);
++				/* MT6363 AUXADC chan[18] VSYSSNS (req=0x1109 mask=0x40, out=0x10d8..0x10d9) */
++				(void)spmi_write8(MT6363_SID, 0x1109u, 0x40u);
 +				uint8_t hi = 0, lo = 0;
 +				for (int t = 0; t < 15; t++) {
 +					ansuz_msleep(1);
-+					if (spmi_read8(MT6363_SID, 0x1089u, &hi) == 0 && (hi & 0x80u)) {
-+						(void)spmi_read8(MT6363_SID, 0x1088u, &lo);
++					if (spmi_read8(MT6363_SID, 0x10D9u, &hi) == 0 && (hi & 0x80u)) {
++						(void)spmi_read8(MT6363_SID, 0x10D8u, &lo);
 +						break;
 +					}
 +				}

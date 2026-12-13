@@ -713,7 +713,7 @@ Subject: [PATCH] Add MT6878 MTU3 USB 2.0 CDC-ACM debug console + clear Orange St
 +	g_usb.line_coding[0] = 0x00; g_usb.line_coding[1] = 0xC2;
 +	g_usb.line_coding[2] = 0x01; g_usb.line_coding[3] = 0x00;
 +	g_usb.line_coding[6] = 8;
-+	g_usb.stream_log = true;
++	g_usb.stream_log = false;
 +	g_usb.bulk_maxp = 512u;
 +	g_usb.log_pos = sweet_log_position();
 +
