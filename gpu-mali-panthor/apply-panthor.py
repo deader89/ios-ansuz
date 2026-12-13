@@ -177,6 +177,34 @@ patch_file(
 
 patch_file(
     "libdrm-xnu/src/xf86drm_xnu.c",
+    "    if (sf.is_user) {\n"
+    "        struct vgpu_import_userptr u = { .addr = sf.addr, .size = sf.size };",
+    "    if (sf.is_user) {\n"
+    "        if (is_panthor_fd(fd)) { errno = ENOTSUP; return -ENOTSUP; }\n"
+    "        struct vgpu_import_userptr u = { .addr = sf.addr, .size = sf.size };",
+)
+
+patch_file(
+    "libdrm-xnu/src/xf86drm_xnu.c",
+    "int drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *prime_fd)\n"
+    "{\n"
+    "    // Exporting BOs as dma-bufs has no XNU equivalent here (sharing goes through IOSurfaces created by Metal).\n"
+    "    (void)fd; (void)handle; (void)flags; (void)prime_fd;\n"
+    "    errno = ENOSYS;\n"
+    "    return -ENOSYS;\n"
+    "}",
+    "int drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *prime_fd)\n"
+    "{\n"
+    "    (void)flags;\n"
+    "    int pfd = vmg_drm_bo_fd(fd, handle);\n"
+    "    if (pfd < 0) { errno = EMFILE; return -EMFILE; }\n"
+    "    *prime_fd = pfd;\n"
+    "    return 0;\n"
+    "}",
+)
+
+patch_file(
+    "libdrm-xnu/src/xf86drm_xnu.c",
     "    struct vgpu_import_iosurface im = { .surface_id = sf.surface, .plane = sf.plane };\n"
     "    flush_fd(fd);\n"
     "    int r = vgpu_ioctl(fd, VGPU_SEL_IMPORT_IOSURFACE, &im);",
