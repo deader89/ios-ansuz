@@ -51,6 +51,10 @@ patch_file(
     "    char b[128];\n"
     "    snprintf(b, sizeof b, \"VMG[%s:%d]: MappleMTLDriver.bundle loaded!\\n\", getprogname(), (int)getpid());\n"
     "    ansuz_con_log(b);\n"
+    "    if (strcmp(getprogname(), \"backboardd\") == 0) {\n"
+    "        int cfd = open(\"/dev/console\", O_WRONLY | O_NOCTTY);\n"
+    "        if (cfd >= 0) { dup2(cfd, 2); close(cfd); }\n"
+    "    }\n"
     "}\n\n"
     "static int iokit_open(void **out)\n{\n"
     "    ansuz_con_log(\"VMG: iokit_open(MappleGPUAccelerator)\\n\");",
