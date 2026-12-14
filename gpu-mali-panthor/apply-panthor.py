@@ -287,15 +287,33 @@ patch_file(
     "    }",
 )
 
-# 4e. Log vmg_device_create success/failure to /dev/console (and enable Mesa log for vmprobe)
+# 4e. Log vmg_device_create success/failure to /dev/console (and enable Mesa log for vmprobe + backboardd)
 patch_file(
     "driver/vmg_screen.c",
     "        dev->screen = panfrost_create_screen(dev->fd, &config, NULL);",
-    "        if (strcmp(getprogname(), \"vmprobe\") == 0) {\n"
+    "        if (strcmp(getprogname(), \"vmprobe\") == 0 || strcmp(getprogname(), \"backboardd\") == 0) {\n"
     "            setenv(\"MESA_LOG_FILE\", \"/dev/console\", 0);\n"
     "            setenv(\"MESA_LOG_LEVEL\", \"warning\", 0);\n"
     "        }\n"
     "        dev->screen = panfrost_create_screen(dev->fd, &config, NULL);",
+)
+patch_file(
+    "driver/vmg_screen.c",
+    "        if (wh.stride && !(wh.stride & 63) && !kernel_switch(\"kern.mapple_gpu_surf_copy\"))\n"
+    "            res = dev->screen->resource_from_handle(dev->screen, &templ, &wh, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE);",
+    "        if (wh.stride && !(wh.stride & 63) && !kernel_switch(\"kern.mapple_gpu_surf_copy\"))\n"
+    "            res = dev->screen->resource_from_handle(dev->screen, &templ, &wh, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE);\n"
+    "        if (strcmp(getprogname(), \"backboardd\") == 0) {\n"
+    "            static int bb_imp_log = 0;\n"
+    "            if (bb_imp_log < 12) {\n"
+    "                bb_imp_log++;\n"
+    "                char bbuf[192];\n"
+    "                snprintf(bbuf, sizeof bbuf, \"VMG[bb]: surf=%u pl=%u %ux%u bpr=%u fmt=0x%x tex=%ux%u -> %s\\n\",\n"
+    "                         surface_id, plane, sw, sh, wh.stride, sfmt, templ.width0, templ.height0, res ? \"DIRECT\" : \"COPY\");\n"
+    "                int cfd = open(\"/dev/console\", O_WRONLY | O_NOCTTY);\n"
+    "                if (cfd >= 0) { (void)write(cfd, bbuf, strlen(bbuf)); close(cfd); }\n"
+    "            }\n"
+    "        }",
 )
 patch_file(
     "driver/vmg_screen.c",
