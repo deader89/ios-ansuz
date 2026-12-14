@@ -116,7 +116,7 @@
 +#endif /* _SWEET_SURFACE_H */
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetSurface.cpp
-@@ -0,0 +1,875 @@
+@@ -0,0 +1,872 @@
 +/*
 + * Built-in IOSurface for SWEET.
 + *
@@ -791,9 +791,6 @@
 +	}
 +	s->parentID = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
 +	ret = sweet_surface_layout(s, props);
-+	if (ret == kIOReturnSuccess && s->pixelFormat == 0x62336138u) {
-+		ret = kIOReturnUnsupported;
-+	}
 +	if (ret == kIOReturnSuccess) {
 +		IOBufferMemoryDescriptor *mem = NULL;
 +		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
