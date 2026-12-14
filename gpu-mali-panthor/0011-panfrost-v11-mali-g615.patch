@@ -119,7 +119,7 @@ new file mode 100644
 index 0000000..d63ff2f
 --- /dev/null
 +++ b/src/panfrost/genxml/v11.xml
-@@ -0,0 +1,2455 @@
+@@ -0,0 +1,2454 @@
 +<!--
 +  Copyright (C) 2026 Collabora Ltd.
 +  SPDX-License-Identifier: MIT
@@ -789,8 +789,7 @@ index 0000000..d63ff2f
 +  </struct>
 +
 +  <struct name="CS NOP" size="2">
-+    <field name="Metadata payload" size="48" start="0" type="hex"/>
-+    <field name="Metadata type" size="8" start="48" type="hex"/>
++    <field name="Ignored" size="56" start="0" type="hex"/>
 +    <field name="Opcode" size="8" start="56" type="CS Opcode" default="NOP"/>
 +  </struct>
 +
