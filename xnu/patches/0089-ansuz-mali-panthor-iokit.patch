@@ -18,7 +18,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 
 --- a/iokit/conf/files.arm64
 +++ b/iokit/conf/files.arm64
-@@ -17,6 +17,7 @@
+@@ -17,7 +17,8 @@
  iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
  iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
  iokit/Kernel/arm/AnsuzStubs.cpp                                  optional iokitcpp
@@ -28,7 +28,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
  iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
 --- a/iokit/KernelConfigTables.cpp
 +++ b/iokit/KernelConfigTables.cpp
-@@ -91,6 +91,11 @@
+@@ -91,7 +91,12 @@
      "     'IOProviderClass' = IOResources;"
      "     'IOMatchCategory' = AnsuzWLAN;"
      "   },"
@@ -42,7 +42,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
      "     'IOClass'         = IOPanicPlatform;"
 --- /dev/null
 +++ b/iokit/Kernel/arm/AnsuzGPU.h
-@@ -0,0 +1,307 @@
+@@ -0,1 +1,308 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   Mali-G615 MC2 (Panthor CSF) IOKit UAPI shared between XNU and userspace.
@@ -352,7 +352,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +#endif /* _ANSUZ_GPU_H */
 --- /dev/null
 +++ b/iokit/Kernel/arm/AnsuzGPU.cpp
-@@ -0,0 +1,1826 @@
+@@ -0,0 +1,1852 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   MappleGPUAccelerator (IOAcceleratorES) — Mali-G615 MC2 Panthor CSF Driver
@@ -1689,9 +1689,16 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +	AnsuzHeap *h = &fState->heaps[slot];
 +	bzero(h, sizeof(*h));
 +
++	uint32_t maxc = a->max_chunks ? a->max_chunks : 16u;
++	if (maxc > 16u) {
++		maxc = 16u;
++	}
 +	uint32_t nchunks = a->initial_chunk_count ? a->initial_chunk_count : 1u;
-+	if (nchunks > 16u) {
-+		nchunks = 16u;
++	if (nchunks < 8u) {
++		nchunks = 8u;
++	}
++	if (nchunks > maxc) {
++		nchunks = maxc;
 +	}
 +	uint32_t csz = a->chunk_size ? a->chunk_size : (2u << 20);
 +	csz = (csz + page_size - 1u) & ~(uint32_t)(page_size - 1u);
@@ -1706,7 +1713,8 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +	m_dcache_clean((vm_offset_t)h->ctxMD->getBytesNoCopy(), page_size);
 +	uint64_t ctxVa = vm->kernNextVa;
 +	vm->kernNextVa += page_size;
-+	if (!vmMapDescriptor(vm, h->ctxMD, 0, ctxVa, page_size, PANTHOR_VM_BIND_OP_MAP_NOEXEC)) {
++	if (!vmMapDescriptor(vm, h->ctxMD, 0, ctxVa, page_size,
++	        PANTHOR_VM_BIND_OP_MAP_NOEXEC | PANTHOR_VM_BIND_OP_MAP_UNCACHED)) {
 +		h->ctxMD->release();
 +		bzero(h, sizeof(*h));
 +		return kIOReturnNoMemory;
@@ -1740,6 +1748,14 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +	a->handle = slot + 1u;
 +	a->tiler_heap_ctx_gpu_va = ctxVa;
 +	a->first_heap_chunk_gpu_va = prevVa;
++	{
++		static uint32_t heapLog = 0;
++		if (heapLog < 8u) {
++			heapLog++;
++			IOLog("ANSUZ GPU: TILER_HEAP vm=%u init=%u max=%u alloc=%u csz=0x%x ctx=0x%llx first=0x%llx\n",
++			    a->vm_id, a->initial_chunk_count, a->max_chunks, h->chunkCount, csz, ctxVa, prevVa);
++		}
++	}
 +	return kIOReturnSuccess;
 +}
 +
@@ -2063,17 +2079,27 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +					sToLogs++;
 +					uint32_t csgOff = 0x1000u + (uint32_t)g->csgSlot * hw->glb_group_stride;
 +					volatile uint32_t *csgCtrl = (volatile uint32_t *)(hw->shared_va + csgOff);
++					uint32_t csgOutVa = csgCtrl[2];
 +					uint32_t csOff = csgOff + 0x40u + qs.queue_index * csgCtrl[6];
 +					volatile uint32_t *csCtrl = (volatile uint32_t *)(hw->shared_va + csOff);
 +					uint32_t csOutVa = csCtrl[2];
-+					uint32_t cfault = 0, cfatal = 0;
-+					uint64_t cfinfo = 0;
++					uint32_t csgAck = 0, cack = 0, cirq = 0, cwait = 0, cblk = 0, cfault = 0, cfatal = 0;
++					uint64_t ccmd = 0, cfinfo = 0;
 +					m_dcache_flush(hw->shared_va, hw->shared_size);
++					if (csgOutVa >= CSF_SHARED_VA && (csgOutVa - CSF_SHARED_VA) + 16u <= hw->shared_size) {
++						volatile uint32_t *csgOut = (volatile uint32_t *)(hw->shared_va + (csgOutVa - CSF_SHARED_VA));
++						csgAck = csgOut[0];
++					}
 +					if (csOutVa >= CSF_SHARED_VA && (csOutVa - CSF_SHARED_VA) + 64u <= hw->shared_size) {
 +						volatile uint32_t *csOut = (volatile uint32_t *)(hw->shared_va + (csOutVa - CSF_SHARED_VA));
-+						cfault = csOut[8];
-+						cfatal = csOut[10];
-+						cfinfo = *(volatile uint64_t *)(csOut + 12);
++						cack   = csOut[0];
++						cirq   = csOut[1];
++						ccmd   = *(volatile uint64_t *)(csOut + 2);
++						cwait  = csOut[4];
++						cblk   = csOut[10];
++						cfault = csOut[12];
++						cfatal = csOut[13];
++						cfinfo = *(volatile uint64_t *)(csOut + 14);
 +					}
 +					m_dcache_flush(qu->rbOutCpuVa, GPU_PAGE_SZ);
 +					uint64_t ext = *(volatile uint64_t *)qu->rbOutCpuVa;
@@ -2081,9 +2107,9 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +					uint32_t asSlot = (vm && vm->asSlot >= 0) ? (uint32_t)vm->asSlot : 1u;
 +					uint32_t fs = m_rd32(hw->mali, MALI_AS_BASE(asSlot) + MALI_AS_FAULTSTATUS);
 +					uint64_t fa = m_rd64(hw->mali, MALI_AS_BASE(asSlot) + MALI_AS_FAULTADDR_LO);
-+					IOLog("ANSUZ GPU: GROUP_SUBMIT timeout (csg=%d seq=%llu got=%llu ins=%llu ext=%llu fault=0x%x fatal=0x%x fi=0x%llx as%u=0x%x@0x%llx)\n",
-+					    g->csgSlot, qu->syncSeq, *syncPtr, qu->insert, ext,
-+					    cfault, cfatal, cfinfo, asSlot, fs, fa);
++					IOLog("ANSUZ GPU: TIMEOUT csg=%d(ack=0x%x) seq=%llu/%llu ins=%llu ext=%llu ack=0x%x irq=0x%x cmd=0x%llx wait=0x%x blk=0x%x flt=0x%x fat=0x%x fi=0x%llx as%u=0x%x@0x%llx\n",
++					    g->csgSlot, csgAck, qu->syncSeq, *syncPtr, qu->insert, ext,
++					    cack, cirq, ccmd, cwait, cblk, cfault, cfatal, cfinfo, asSlot, fs, fa);
 +				}
 +			}
 +		}
