@@ -352,7 +352,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +#endif /* _ANSUZ_GPU_H */
 --- /dev/null
 +++ b/iokit/Kernel/arm/AnsuzGPU.cpp
-@@ -0,0 +1,1864 @@
+@@ -0,0 +1,1883 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   MappleGPUAccelerator (IOAcceleratorES) — Mali-G615 MC2 Panthor CSF Driver
@@ -2076,6 +2076,25 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +						uintptr_t kva = fState->bos[b].surface->kernelAddress();
 +						if (kva != 0) {
 +							m_dcache_flush((vm_offset_t)kva, (size_t)fState->bos[b].size);
++							{
++								static uint32_t sPixLogs = 0;
++								if (sPixLogs < 40u) {
++									const uint32_t *pw = (const uint32_t *)kva;
++									uint32_t nw = (uint32_t)(fState->bos[b].size / 4u), nz = 0, first = 0, ns = 0;
++									for (uint32_t pi = 0; pi < nw; pi += 509u) {
++										ns++;
++										if (pw[pi] != 0u) {
++											if (nz == 0u) {
++												first = pw[pi];
++											}
++											nz++;
++										}
++								}
++								sPixLogs++;
++								IOLog("ANSUZ GPU: SURFPIX bo=%u sz=%llu samp=%u nz=%u first=0x%08x mid=0x%08x\n", b + 1u,
++								    (unsigned long long)fState->bos[b].size, ns, nz, first, pw[nw / 2u]);
++								}
++							}
 +						}
 +					} else if (fState->bos[b].mem != NULL) {
 +						IOBufferMemoryDescriptor *bmd = OSDynamicCast(IOBufferMemoryDescriptor, fState->bos[b].mem);
