@@ -54,8 +54,6 @@ patch_file(
     "    if (strcmp(getprogname(), \"backboardd\") == 0) {\n"
     "        int cfd = open(\"/dev/console\", O_WRONLY | O_NOCTTY);\n"
     "        if (cfd >= 0) { dup2(cfd, 2); close(cfd); }\n"
-    "        setenv(\"TSMTL_LOG\", \"1\", 1);\n"
-    "        setenv(\"VMG_CAPTRACE\", \"1\", 1);\n"
     "    }\n"
     "}\n\n"
     "static int iokit_open(void **out)\n{\n"
@@ -120,6 +118,15 @@ patch_file(
     "        case DRM_IOCTL_GET_CAP: {\n"
     "            struct drm_get_cap *cap = (struct drm_get_cap *)arg;\n"
     "            cap->value = 1;\n"
+    "            return 0;\n"
+    "        }\n"
+    "        case 0xc0086202u: { /* DMA_BUF_IOCTL_EXPORT_SYNC_FILE */\n"
+    "            struct { uint32_t flags; int32_t fd; } *esf = arg;\n"
+    "            esf->fd = open(\"/dev/null\", O_RDONLY | O_CLOEXEC);\n"
+    "            if (esf->fd < 0) { errno = EMFILE; return -1; }\n"
+    "            return 0;\n"
+    "        }\n"
+    "        case 0x40086203u: { /* DMA_BUF_IOCTL_IMPORT_SYNC_FILE */\n"
     "            return 0;\n"
     "        }\n"
     "        default: {\n"
@@ -276,6 +283,21 @@ patch_file(
     "    }\n"
     "    errno = ENOSYS; return -ENOSYS;\n"
     "}",
+)
+
+# 4c2. Accept already-signaled sync_file fds (from DMA_BUF_IOCTL_EXPORT_SYNC_FILE) in drmSyncobjImportSyncFile
+patch_file(
+    "libdrm-xnu/src/xf86drm_xnu.c",
+    "    if (!f.fd) { errno = EINVAL; return -EINVAL; }",
+    "    if (!f.fd) {\n"
+    "        if (is_panthor_fd(fd)) {\n"
+    "            uint32_t h = handle;\n"
+    "            struct drm_syncobj_array sa = { .handles = (uintptr_t)&h, .count_handles = 1 };\n"
+    "            vgpu_raw_ioctl(fd, AP_SEL_SYNCOBJ_SIGNAL, &sa, sizeof sa);\n"
+    "            return 0;\n"
+    "        }\n"
+    "        errno = EINVAL; return -EINVAL;\n"
+    "    }",
 )
 
 # 4d. Log drmMap failures to /dev/console
