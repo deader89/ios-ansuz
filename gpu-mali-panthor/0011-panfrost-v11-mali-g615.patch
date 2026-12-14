@@ -65,7 +65,7 @@ index e5829b0..412b2aa 100644
                                  uint32_t size, uint64_t gpu_id, uint32_t *regs);
  void pandecode_cs_binary_v12(struct pandecode_context *ctx, uint64_t bin,
 diff --git a/src/panfrost/genxml/decode_common.c b/src/panfrost/genxml/decode_common.c
-index 26a8026..d09ea21 100644
+index 26a8026..96ee55b 100644
 --- a/src/panfrost/genxml/decode_common.c
 +++ b/src/panfrost/genxml/decode_common.c
 @@ -417,6 +417,9 @@ pandecode_interpret_cs(struct pandecode_context *ctx, uint64_t queue_gpu_va,
@@ -77,6 +77,26 @@ index 26a8026..d09ea21 100644
 +      break;
     case 12:
        pandecode_interpret_cs_v12(ctx, queue_gpu_va, size, gpu_id, regs);
+       break;
+@@ -443,6 +446,9 @@ pandecode_cs_binary(struct pandecode_context *ctx, uint64_t bin_gpu_va,
+    case 10:
+       pandecode_cs_binary_v10(ctx, bin_gpu_va, size);
+       break;
++   case 11:
++      pandecode_cs_binary_v11(ctx, bin_gpu_va, size);
++      break;
+    case 12:
+       pandecode_cs_binary_v12(ctx, bin_gpu_va, size);
+       break;
+@@ -469,6 +475,9 @@ pandecode_cs_trace(struct pandecode_context *ctx, uint64_t trace_gpu_va,
+    case 10:
+       pandecode_cs_trace_v10(ctx, trace_gpu_va, size, gpu_id);
+       break;
++   case 11:
++      pandecode_cs_trace_v11(ctx, trace_gpu_va, size, gpu_id);
++      break;
+    case 12:
+       pandecode_cs_trace_v12(ctx, trace_gpu_va, size, gpu_id);
        break;
 diff --git a/src/panfrost/genxml/gen_macros.h b/src/panfrost/genxml/gen_macros.h
 index c1e8ab1..d5d06ed 100644
@@ -116,7 +136,7 @@ index cece290..35edc05 100644
      ['decode.c', 'decode_jm.c', 'decode_csf.c', pan_packers],
 diff --git a/src/panfrost/genxml/v11.xml b/src/panfrost/genxml/v11.xml
 new file mode 100644
-index 0000000..d63ff2f
+index 0000000..7e557eb
 --- /dev/null
 +++ b/src/panfrost/genxml/v11.xml
 @@ -0,0 +1,2454 @@
@@ -2633,6 +2653,27 @@ index f544432..2b644e6 100644
     FMT_TABLE(12);
     FMT_TABLE(13);
     FMT_TABLE(14);
+diff --git a/src/panfrost/lib/pan_mod.h b/src/panfrost/lib/pan_mod.h
+index 1bd9a75..386f195 100644
+--- a/src/panfrost/lib/pan_mod.h
++++ b/src/panfrost/lib/pan_mod.h
+@@ -82,6 +82,7 @@ const struct pan_mod_handler *pan_mod_get_handler_v6(uint64_t modifier);
+ const struct pan_mod_handler *pan_mod_get_handler_v7(uint64_t modifier);
+ const struct pan_mod_handler *pan_mod_get_handler_v9(uint64_t modifier);
+ const struct pan_mod_handler *pan_mod_get_handler_v10(uint64_t modifier);
++const struct pan_mod_handler *pan_mod_get_handler_v11(uint64_t modifier);
+ const struct pan_mod_handler *pan_mod_get_handler_v12(uint64_t modifier);
+ const struct pan_mod_handler *pan_mod_get_handler_v13(uint64_t modifier);
+ const struct pan_mod_handler *pan_mod_get_handler_v14(uint64_t modifier);
+@@ -102,6 +103,8 @@ pan_mod_get_handler(unsigned arch, uint64_t modifier)
+       return pan_mod_get_handler_v9(modifier);
+    case 10:
+       return pan_mod_get_handler_v10(modifier);
++   case 11:
++      return pan_mod_get_handler_v11(modifier);
+    case 12:
+       return pan_mod_get_handler_v12(modifier);
+    case 13:
 diff --git a/src/panfrost/libpan/libpan.h b/src/panfrost/libpan/libpan.h
 index cc79ea9..2cd3b8b 100644
 --- a/src/panfrost/libpan/libpan.h
