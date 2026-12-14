@@ -126,7 +126,8 @@ patch_file(
     "            if (esf->fd < 0) { errno = EMFILE; return -1; }\n"
     "            return 0;\n"
     "        }\n"
-    "        case 0x40086203u: { /* DMA_BUF_IOCTL_IMPORT_SYNC_FILE */\n"
+    "        case 0x40086203u:\n"
+    "        case 0x80086203u: { /* DMA_BUF_IOCTL_IMPORT_SYNC_FILE (Linux / Darwin) */\n"
     "            return 0;\n"
     "        }\n"
     "        default: {\n"
@@ -438,3 +439,17 @@ diff --git a/src/panfrost/lib/kmod/panthor_kmod.c b/src/panfrost/lib/kmod/pantho
 """
 )
 print(f"wrote: {mesa_patch}")
+
+# 6. Install native Valhall v11 (Mali-G615 / G715) Mesa patch & add v11 to mesa/build.sh
+import shutil
+v11_src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "0011-panfrost-v11-mali-g615.patch")
+v11_dst = os.path.join(ROOT, "mesa/patches/0011-panfrost-v11-mali-g615.patch")
+shutil.copyfile(v11_src, v11_dst)
+print(f"copied: {v11_dst}")
+
+patch_file(
+    "mesa/build.sh",
+    "for v in 4 5 6 7 9 10 12 13 14; do",
+    "for v in 4 5 6 7 9 10 11 12 13 14; do",
+)
+

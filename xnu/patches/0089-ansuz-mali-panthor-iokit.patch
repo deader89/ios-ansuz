@@ -1339,10 +1339,10 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +	switch (a->type) {
 +	case PANTHOR_QUERY_GPU_INFO: {
 +		struct panthor_gpu_info *g = (struct panthor_gpu_info *)out;
-+		/* Mesa 26.2.6 panfrost/panthor has v10 (Mali-G610, 0xa867) and v12 (Mali-G720),
-+		 * but no v11 (Mali-G615, 0xb8a3) model entry. Valhall v11 is CSF/ISA-compatible
-+		 * with v10, so present 0xa8670000 while keeping real Mali-G615 feature regs. */
-+		g->gpu_id = 0xa8670000u;
++		/* Report real Mali-G615 (Valhall v11, 0xb8a3) GPU_ID so Mesa uses native v11
++		 * CSF instructions (v10 RUN_TILING triggers 0x51 INSTR_INVALID_ENC on v11).
++		 * Keep exact line count to preserve patch hunk header. */
++		g->gpu_id = m_rd32(mali, MALI_GPU_ID);
 +		g->gpu_rev = m_rd32(mali, MALI_GPU_REVID);
 +		g->csf_id = m_rd32(mali, MALI_CSF_ID);
 +		g->l2_features = m_rd32(mali, MALI_L2_FEATURES);
@@ -1362,9 +1362,9 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +		g->shader_present = m_rd64(mali, MALI_SHADER_PRESENT_LO);
 +		g->l2_present = m_rd64(mali, MALI_L2_PRESENT_LO);
 +		g->tiler_present = m_rd64(mali, MALI_TILER_PRESENT_LO);
-+		/* Mali-G615 reports core_features=4, but Mesa _pan_get_model requires
-+		 * gpu_variant (core_features & 0xff) == 0 for Mali-G610 (0xa8670000). */
-+		g->core_features = 0u;
++		/* Report real Mali-G615 core_features (4) matching Mesa PAN_PROD_ID(11, 8, 3)
++		 * variant 4 ("G615") in pan_model.c. */
++		g->core_features = m_rd32(mali, MALI_CORE_FEATURES);
 +		g->gpu_features = m_rd64(mali, MALI_GPU_FEATURES_LO);
 +		outSz = sizeof(*g);
 +		break;
