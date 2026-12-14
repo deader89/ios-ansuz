@@ -2083,23 +2083,23 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +					uint32_t csOff = csgOff + 0x40u + qs.queue_index * csgCtrl[6];
 +					volatile uint32_t *csCtrl = (volatile uint32_t *)(hw->shared_va + csOff);
 +					uint32_t csOutVa = csCtrl[2];
-+					uint32_t csgAck = 0, cack = 0, cirq = 0, cwait = 0, cblk = 0, cfault = 0, cfatal = 0;
-+					uint64_t ccmd = 0, cfinfo = 0;
++					uint32_t csgAck = 0, cack = 0, cwait = 0, cblk = 0, cfault = 0, cfatal = 0;
++					uint64_t ccmd = 0, cfinfo = 0, cfati = 0;
 +					m_dcache_flush(hw->shared_va, hw->shared_size);
 +					if (csgOutVa >= CSF_SHARED_VA && (csgOutVa - CSF_SHARED_VA) + 16u <= hw->shared_size) {
 +						volatile uint32_t *csgOut = (volatile uint32_t *)(hw->shared_va + (csgOutVa - CSF_SHARED_VA));
 +						csgAck = csgOut[0];
 +					}
-+					if (csOutVa >= CSF_SHARED_VA && (csOutVa - CSF_SHARED_VA) + 64u <= hw->shared_size) {
++					if (csOutVa >= CSF_SHARED_VA && (csOutVa - CSF_SHARED_VA) + 160u <= hw->shared_size) {
 +						volatile uint32_t *csOut = (volatile uint32_t *)(hw->shared_va + (csOutVa - CSF_SHARED_VA));
 +						cack   = csOut[0];
-+						cirq   = csOut[1];
-+						ccmd   = *(volatile uint64_t *)(csOut + 2);
-+						cwait  = csOut[4];
-+						cblk   = csOut[10];
-+						cfault = csOut[12];
-+						cfatal = csOut[13];
-+						cfinfo = *(volatile uint64_t *)(csOut + 14);
++						ccmd   = *(volatile uint64_t *)(csOut + 16);
++						cwait  = csOut[18];
++						cblk   = csOut[24];
++						cfault = csOut[32];
++						cfatal = csOut[33];
++						cfinfo = *(volatile uint64_t *)(csOut + 34);
++						cfati  = *(volatile uint64_t *)(csOut + 36);
 +					}
 +					m_dcache_flush(qu->rbOutCpuVa, GPU_PAGE_SZ);
 +					uint64_t ext = *(volatile uint64_t *)qu->rbOutCpuVa;
@@ -2107,9 +2107,9 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +					uint32_t asSlot = (vm && vm->asSlot >= 0) ? (uint32_t)vm->asSlot : 1u;
 +					uint32_t fs = m_rd32(hw->mali, MALI_AS_BASE(asSlot) + MALI_AS_FAULTSTATUS);
 +					uint64_t fa = m_rd64(hw->mali, MALI_AS_BASE(asSlot) + MALI_AS_FAULTADDR_LO);
-+					IOLog("ANSUZ GPU: TIMEOUT csg=%d(ack=0x%x) seq=%llu/%llu ins=%llu ext=%llu ack=0x%x irq=0x%x cmd=0x%llx wait=0x%x blk=0x%x flt=0x%x fat=0x%x fi=0x%llx as%u=0x%x@0x%llx\n",
++					IOLog("ANSUZ GPU: TIMEOUT csg=%d(ack=0x%x) seq=%llu/%llu ins=%llu ext=%llu ack=0x%x cmd=0x%llx wait=0x%x blk=0x%x flt=0x%x(0x%llx) fat=0x%x(0x%llx) as%u=0x%x@0x%llx\n",
 +					    g->csgSlot, csgAck, qu->syncSeq, *syncPtr, qu->insert, ext,
-+					    cack, cirq, ccmd, cwait, cblk, cfault, cfatal, cfinfo, asSlot, fs, fa);
++					    cack, ccmd, cwait, cblk, cfault, cfinfo, cfatal, cfati, asSlot, fs, fa);
 +				}
 +			}
 +		}
