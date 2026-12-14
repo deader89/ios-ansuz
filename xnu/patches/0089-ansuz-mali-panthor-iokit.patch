@@ -18,7 +18,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 
 --- a/iokit/conf/files.arm64
 +++ b/iokit/conf/files.arm64
-@@ -17,7 +17,8 @@
+@@ -17,6 +17,7 @@
  iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
  iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
  iokit/Kernel/arm/AnsuzStubs.cpp                                  optional iokitcpp
@@ -28,7 +28,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
  iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
 --- a/iokit/KernelConfigTables.cpp
 +++ b/iokit/KernelConfigTables.cpp
-@@ -91,7 +91,12 @@
+@@ -91,6 +91,11 @@
      "     'IOProviderClass' = IOResources;"
      "     'IOMatchCategory' = AnsuzWLAN;"
      "   },"
@@ -42,7 +42,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
      "     'IOClass'         = IOPanicPlatform;"
 --- /dev/null
 +++ b/iokit/Kernel/arm/AnsuzGPU.h
-@@ -0,1 +1,308 @@
+@@ -0,0 +1,307 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   Mali-G615 MC2 (Panthor CSF) IOKit UAPI shared between XNU and userspace.
