@@ -54,6 +54,8 @@ patch_file(
     "    if (strcmp(getprogname(), \"backboardd\") == 0) {\n"
     "        int cfd = open(\"/dev/console\", O_WRONLY | O_NOCTTY);\n"
     "        if (cfd >= 0) { dup2(cfd, 2); close(cfd); }\n"
+    "        setenv(\"TSMTL_LOG\", \"1\", 1);\n"
+    "        setenv(\"VMG_CAPTRACE\", \"1\", 1);\n"
     "    }\n"
     "}\n\n"
     "static int iokit_open(void **out)\n{\n"
@@ -312,8 +314,23 @@ patch_file(
 )
 patch_file(
     "driver/vmg_screen.c",
-    "if ((d->mtl_format == 554 || d->mtl_format == 555) && !d->rotation)",
-    "if ((d->mtl_format == 552 || d->mtl_format == 553 || d->mtl_format == 554 || d->mtl_format == 555) && !d->rotation)",
+    "    texture_template(dev, d, &templ);\n"
+    "    if (templ.format == PIPE_FORMAT_NONE) return NULL;\n"
+    "    if ((d->mtl_format == 554 || d->mtl_format == 555) && !d->rotation)",
+    "    texture_template(dev, d, &templ);\n"
+    "    if (strcmp(getprogname(), \"backboardd\") == 0) {\n"
+    "        static int bb_pre_log = 0;\n"
+    "        if (bb_pre_log < 16) {\n"
+    "            bb_pre_log++;\n"
+    "            char pbuf[192];\n"
+    "            snprintf(pbuf, sizeof pbuf, \"VMG[bb]: iosurf_in id=%u pl=%u mtl=%u %ux%u rot=%u pipe=%d\\n\",\n"
+    "                     surface_id, plane, d->mtl_format, d->width, d->height, d->rotation, (int)templ.format);\n"
+    "            int cfd = open(\"/dev/console\", O_WRONLY | O_NOCTTY);\n"
+    "            if (cfd >= 0) { (void)write(cfd, pbuf, strlen(pbuf)); close(cfd); }\n"
+    "        }\n"
+    "    }\n"
+    "    if (templ.format == PIPE_FORMAT_NONE) return NULL;\n"
+    "    if ((d->mtl_format == 552 || d->mtl_format == 553 || d->mtl_format == 554 || d->mtl_format == 555) && !d->rotation)",
 )
 patch_file(
     "driver/vmg_screen.c",
