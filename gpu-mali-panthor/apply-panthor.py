@@ -301,6 +301,20 @@ patch_file(
     "        }\n"
     "        dev->screen = panfrost_create_screen(dev->fd, &config, NULL);",
 )
+# 4f. Disable Extended XR10 formats so backboardd creates linear BGRA (0x42475241, planes=0, bpr=4608)
+# instead of 2-plane compressed/XR10 'b3a8' (0x62336138) which SweetFB cannot blit and vmg_screen.c rejects.
+patch_file(
+    "driver/metal/VMDevice.m",
+    "- (BOOL)areRasterOrderGroupsSupported { return NO; }",
+    "- (BOOL)areRasterOrderGroupsSupported { return NO; }\n"
+    "- (BOOL)supportsExtendedXR10Formats { return NO; }\n"
+    "- (BOOL)isExtendedXR10FormatsSupported { return NO; }",
+)
+patch_file(
+    "driver/vmg_screen.c",
+    "if ((d->mtl_format == 554 || d->mtl_format == 555) && !d->rotation)",
+    "if ((d->mtl_format == 552 || d->mtl_format == 553 || d->mtl_format == 554 || d->mtl_format == 555) && !d->rotation)",
+)
 patch_file(
     "driver/vmg_screen.c",
     "        if (wh.stride && !(wh.stride & 63) && !kernel_switch(\"kern.mapple_gpu_surf_copy\"))\n"
