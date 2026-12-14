@@ -352,7 +352,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +#endif /* _ANSUZ_GPU_H */
 --- /dev/null
 +++ b/iokit/Kernel/arm/AnsuzGPU.cpp
-@@ -0,0 +1,1852 @@
+@@ -0,0 +1,1864 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   MappleGPUAccelerator (IOAcceleratorES) — Mali-G615 MC2 Panthor CSF Driver
@@ -2039,10 +2039,13 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +			m_wr32(hw->doorbells, (uint32_t)qu->doorbell * 0x10000u, 1u);
 +
 +			static uint32_t sSubmitLogs = 0;
++			static uint32_t sCsgLogs[8] = {0};
 +			sSubmitLogs++;
-+			if (sSubmitLogs <= 20u || (sSubmitLogs % 50u) == 0u) {
-+				IOLog("ANSUZ GPU: GROUP_SUBMIT #%u csg=%d q=%u stream=0x%llx sz=%u\n",
-+				    sSubmitLogs, g->csgSlot, qs.queue_index, qs.stream_addr, qs.stream_size);
++			uint32_t cidx = (g->csgSlot >= 0 && g->csgSlot < 8) ? (uint32_t)g->csgSlot : 0u;
++			sCsgLogs[cidx]++;
++			if (sCsgLogs[cidx] <= 6u || (sSubmitLogs % 50u) == 0u) {
++				IOLog("ANSUZ GPU: GROUP_SUBMIT #%u csg=%d(#%u) q=%u stream=0x%llx sz=%u\n",
++				    sSubmitLogs, g->csgSlot, sCsgLogs[cidx], qs.queue_index, qs.stream_addr, qs.stream_size);
 +			}
 +			/* Wait for GPU SYNC_ADD64 completion (up to 1000 ms) */
 +			volatile uint64_t *syncPtr = (volatile uint64_t *)qu->syncMD->getBytesNoCopy();
@@ -2056,6 +2059,15 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +				IOSleep(1);
 +			}
 +			if (ok) {
++				/* Unconditionally clean+invalidate Mali-G615 L2 for this AS into DRAM */
++				AnsuzVM *vm = (g->vmId > 0u && g->vmId <= kMaxVMs) ? &fState->vms[g->vmId - 1u] : NULL;
++				if (vm != NULL && vm->asSlot >= 0) {
++					uint32_t base = MALI_AS_BASE((uint32_t)vm->asSlot);
++					m_wr32(hw->mali, base + MALI_AS_LOCKADDR_LO, 47u);
++					m_wr32(hw->mali, base + MALI_AS_LOCKADDR_HI, 0u);
++					fAccel->asCmd(vm->asSlot, MALI_AS_CMD_LOCK);
++					fAccel->asCmd(vm->asSlot, MALI_AS_CMD_FLUSH_MEM);
++				}
 +				for (uint32_t b = 0; b < kMaxBOs; b++) {
 +					if (!fState->bos[b].used) {
 +						continue;
