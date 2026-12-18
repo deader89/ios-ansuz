@@ -1,24 +1,25 @@
 From: ios-ansuz
-Subject: [PATCH] Mali-G615: skip CPU cache maintenance for write-combined BOs, 4096-entry BO table, BOSTAT
+Subject: [PATCH] Mali-G615: write-combined physical BO views, 4096-entry BO table, BOSTAT
 
 - Mesa sees Panthor driver version 1.5 (< 1.7), so it never requests cached
   (WB_MMAP) mappings and never issues BO_SYNC: it expects write-combined BO
-  mappings, like Linux panthor. The cache mode of a user mapping comes from the
-  caller's IOConnectMapMemory64 options (mapClientMemory64 replaces the
-  kIOMapUserOptionsMask bits of *options), so libdrm-xnu (apply-panthor.py
-  step 8) maps such BOs write-combined and marks them at BO_CREATE with the
-  private flag bit 31. Those BOs skip the CPU cache maintenance around
-  GROUP_SUBMIT (SUBMITSTAT showed ~4.5 ms of ~5.6 ms per submit spent
-  flushing ~60 MB of mapped BOs). Unmarked BOs and imported IOSurfaces keep it.
-  BO creation now cleans+invalidates the kernel's cached alias after bzero.
-  boot-arg ansuz_gpu_wc=0 keeps the maintenance for every BO.
+  mappings, like Linux panthor. clientMemoryForType now hands user space a
+  physical IOMemoryDescriptor of the BO's pages created with
+  kIOWriteCombineCache (device pager, WIMG per mapping) for BOs created
+  without WB_MMAP/NO_MMAP. Those BOs skip the CPU cache maintenance around
+  GROUP_SUBMIT (SUBMITSTAT: ~4.5 ms of ~5.6 ms per submit flushing ~60 MB).
+  A user-requested WC mapping of the IOBufferMemoryDescriptor itself changes
+  the cache attribute of the backing VM object (shared kernel memory) and hung
+  iOS hard (d1beb1f); this path changes no VM object. New BOs are cleaned and
+  invalidated after bzero, and the kernel does not touch them with the CPU
+  afterwards. boot-arg ansuz_gpu_wc=0 keeps cached mappings + maintenance.
 - kMaxBOs 512 -> 4096: BO_CREATE failed with kIOReturnNoResources after the
   table filled up, and Mesa then dropped draws (prepare_draw failed).
 - Log "ANSUZ GPU: BOSTAT" (live BOs by mapping kind and size, create/import/
   close/fail counters) together with each SUBMITSTAT.
 
 diff --git a/iokit/Kernel/arm/AnsuzGPU.cpp b/iokit/Kernel/arm/AnsuzGPU.cpp
-index c6f9b20..ab78c76 100644
+index c6f9b20..99daf50 100644
 --- a/iokit/Kernel/arm/AnsuzGPU.cpp
 +++ b/iokit/Kernel/arm/AnsuzGPU.cpp
 @@ -214,7 +214,7 @@ struct AnsuzPTPage {
@@ -30,26 +31,72 @@ index c6f9b20..ab78c76 100644
  static constexpr uint32_t kMaxVMs      = 7;   /* hardware AS 1..7 */
  static constexpr uint32_t kMaxGroups   = 7;   /* hardware CSG 0..6 */
  static constexpr uint32_t kMaxQueues   = 4;
-@@ -227,9 +227,37 @@ struct AnsuzBO {
+@@ -227,9 +227,83 @@ struct AnsuzBO {
  	SweetSurface       *surface;   /* non-NULL if imported IOSurface */
  	uint64_t            size;
  	uint32_t            flags;
 -	bool                cpuMapped; /* user mapping handed out: CPU may read/write it */
 +	bool                cpuMapped; /* cached user mapping handed out: needs CPU cache maintenance */
 +	bool                wcMapped;  /* write-combined user mapping handed out: no maintenance needed */
++	IOMemoryDescriptor *umem;      /* write-combined physical view of mem handed to user space, or NULL */
  };
  
 +/*
 + * Mesa (Panthor driver version < 1.7 as reported by libdrm-xnu) never asks for cached mappings
 + * and never issues BO_SYNC: it expects every BO mapping to be write-combined, like Linux panthor.
-+ * The cache mode of a user mapping is chosen by user space (IOUserClient::mapClientMemory64 takes
-+ * the kIOMapCacheMask bits from the caller's IOConnectMapMemory64 options), so libdrm-xnu marks
-+ * BOs it will map write-combined with kAnsuzBoUserWC at BO_CREATE. Only those skip the kernel's
-+ * CPU cache maintenance around GROUP_SUBMIT; anything else keeps it (old user space stays correct).
-+ * boot-arg ansuz_gpu_wc=0 keeps the maintenance for every BO.
++ *
++ * Asking IOKit for a write-combined mapping of the BO's IOBufferMemoryDescriptor (user
++ * kIOMapWriteCombineCache, or an IOBMD allocated with a cache mode) changes the cache attribute of
++ * the backing VM object with MAP_MEM_ONLY; for wired kernel buffers that object is shared kernel
++ * memory, and iOS hung hard about a minute into boot (d1beb1f). Instead, user space gets a
++ * *physical* descriptor of the BO's pages created with kIOWriteCombineCache: physical descriptors
++ * map through the device pager with their own WIMG per mapping, and nothing else changes. The
++ * kernel's cached alias is cleaned+invalidated at creation and not touched by the CPU afterwards
++ * (same scheme as Linux dma_alloc for non-coherent devices). Those BOs skip the CPU cache
++ * maintenance around GROUP_SUBMIT. boot-arg ansuz_gpu_wc=0 keeps cached mappings + maintenance.
 + */
++static constexpr uint32_t kPanthorBoNoMmap = 1u << 0;   /* DRM_PANTHOR_BO_NO_MMAP */
 +static constexpr uint32_t kPanthorBoWbMmap = 1u << 1;   /* DRM_PANTHOR_BO_WB_MMAP */
-+static constexpr uint32_t kAnsuzBoUserWC   = 1u << 31;  /* private: user space maps this BO write-combined */
++
++/* Write-combined physical view of a wired IOBufferMemoryDescriptor, or NULL. */
++static IOMemoryDescriptor *
++ansuz_wc_view(IOBufferMemoryDescriptor *md, uint64_t size)
++{
++	uint32_t maxRanges = (uint32_t)(size / page_size);
++	IOAddressRange *r = IONewData(IOAddressRange, maxRanges);
++	if (r == NULL) {
++		return NULL;
++	}
++	uint32_t n = 0;
++	for (uint64_t off = 0; off < size;) {
++		IOByteCount len = 0;
++		addr64_t pa = md->getPhysicalSegment(off, &len, kIOMemoryMapperNone);
++		if (pa == 0 || len == 0) {
++			IODeleteData(r, IOAddressRange, maxRanges);
++			return NULL;
++		}
++		if (len > size - off) {
++			len = (IOByteCount)(size - off);
++		}
++		if (n > 0 && r[n - 1].address + r[n - 1].length == pa) {
++			r[n - 1].length += len;
++		} else {
++			if (n == maxRanges) {
++				IODeleteData(r, IOAddressRange, maxRanges);
++				return NULL;
++			}
++			r[n].address = pa;
++			r[n].length = len;
++			n++;
++		}
++		off += len;
++	}
++	/* the ranges are copied (no kIOMemoryAsReference); the result is returned retained */
++	IOMemoryDescriptor *v = IOMemoryDescriptor::withAddressRanges(r, n,
++	    kIODirectionInOut | (kIOWriteCombineCache << kIOMemoryBufferCacheShift), TASK_NULL);
++	IODeleteData(r, IOAddressRange, maxRanges);
++	return v;
++}
 +static int
 +ansuz_gpu_wc_enabled(void)
 +{
@@ -64,28 +111,42 @@ index c6f9b20..ab78c76 100644
 +}
 +
 +/* BO table counters, reported with SUBMITSTAT */
-+static uint32_t sBoCreates, sBoImports, sBoCloses, sBoCreateFails;
++static uint32_t sBoCreates, sBoImports, sBoCloses, sBoCreateFails, sBoWcViewFails;
 +
  struct AnsuzVM {
  	bool        used;
  	int         asSlot;            /* 1..7 */
-@@ -690,8 +718,13 @@ AnsuzGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
+@@ -641,6 +715,9 @@ AnsuzGPUUserClient::clientClose(void)
+ 					if (fState->bos[i].mem != NULL) {
+ 						fState->bos[i].mem->release();
+ 					}
++					if (fState->bos[i].umem != NULL) {
++						fState->bos[i].umem->release();
++					}
+ 					if (fState->bos[i].surface != NULL) {
+ 						fState->bos[i].surface->release();
+ 					}
+@@ -689,10 +766,16 @@ AnsuzGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
+ 		if (!bo->used || bo->mem == NULL) {
  			return kIOReturnNotFound;
  		}
- 		bo->mem->retain();
+-		bo->mem->retain();
 -		bo->cpuMapped = true;
--		*options = 0;
-+		if (bo->surface == NULL && ansuz_gpu_wc_enabled() &&
-+		    (bo->flags & kAnsuzBoUserWC) != 0u && (bo->flags & kPanthorBoWbMmap) == 0u) {
++		if (bo->umem != NULL) {
++			bo->umem->retain();
 +			bo->wcMapped = true;
++			*memory = bo->umem;
 +		} else {
++			bo->mem->retain();
 +			bo->cpuMapped = true;
++			*memory = bo->mem;
 +		}
-+		*options = 0;   /* the cache mode comes from the caller's map options */
- 		*memory = bo->mem;
+ 		*options = 0;
+-		*memory = bo->mem;
  		return kIOReturnSuccess;
  	});
-@@ -1240,6 +1273,7 @@ AnsuzGPUUserClient::selBoCreate(struct panthor_bo_create *a)
+ }
+@@ -1240,6 +1323,7 @@ AnsuzGPUUserClient::selBoCreate(struct panthor_bo_create *a)
  		}
  	}
  	if (slot >= kMaxBOs || a->size == 0u) {
@@ -93,7 +154,7 @@ index c6f9b20..ab78c76 100644
  		return kIOReturnNoResources;
  	}
  	uint64_t aligned = (a->size + page_size - 1ULL) & ~(uint64_t)(page_size - 1ULL);
-@@ -1249,7 +1283,9 @@ AnsuzGPUUserClient::selBoCreate(struct panthor_bo_create *a)
+@@ -1249,12 +1333,23 @@ AnsuzGPUUserClient::selBoCreate(struct panthor_bo_create *a)
  		return kIOReturnNoMemory;
  	}
  	bzero(md->getBytesNoCopy(), (size_t)aligned);
@@ -104,7 +165,21 @@ index c6f9b20..ab78c76 100644
  	fState->bos[slot].used = true;
  	fState->bos[slot].mem = md;
  	fState->bos[slot].surface = NULL;
-@@ -1277,6 +1313,7 @@ AnsuzGPUUserClient::selGemClose(struct panthor_gem_close *a)
+ 	fState->bos[slot].size = aligned;
+ 	fState->bos[slot].flags = a->flags;
++	fState->bos[slot].cpuMapped = false;
++	fState->bos[slot].wcMapped = false;
++	fState->bos[slot].umem = NULL;
++	if (ansuz_gpu_wc_enabled() && (a->flags & (kPanthorBoWbMmap | kPanthorBoNoMmap)) == 0u) {
++		fState->bos[slot].umem = ansuz_wc_view(md, aligned);
++		if (fState->bos[slot].umem == NULL) {
++			sBoWcViewFails++;
++		}
++	}
+ 	a->size = aligned;
+ 	a->handle = slot + 1u;
+ 	return kIOReturnSuccess;
+@@ -1277,9 +1372,13 @@ AnsuzGPUUserClient::selGemClose(struct panthor_gem_close *a)
  		return kIOReturnBadArgument;
  	}
  	AnsuzBO *bo = &fState->bos[a->handle - 1u];
@@ -112,7 +187,13 @@ index c6f9b20..ab78c76 100644
  	if (bo->mem != NULL) {
  		bo->mem->release();
  	}
-@@ -1341,6 +1378,7 @@ AnsuzGPUUserClient::selImportIOSurface(struct panthor_import_iosurface *a)
++	if (bo->umem != NULL) {
++		bo->umem->release();
++	}
+ 	if (bo->surface != NULL) {
+ 		bo->surface->release();
+ 	}
+@@ -1341,6 +1440,7 @@ AnsuzGPUUserClient::selImportIOSurface(struct panthor_import_iosurface *a)
  		return kIOReturnNoResources;
  	}
  	s->memory->retain();
@@ -120,7 +201,7 @@ index c6f9b20..ab78c76 100644
  	fState->bos[slot].used = true;
  	fState->bos[slot].mem = s->memory;
  	fState->bos[slot].surface = s;
-@@ -1827,6 +1865,33 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+@@ -1827,6 +1927,33 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
  						}
  					}
  				}
@@ -147,9 +228,9 @@ index c6f9b20..ab78c76 100644
 +						}
 +					}
 +					IOLog("ANSUZ GPU: BOSTAT live=%u/%u cached=%u(%lluK) wc=%u(%lluK) surf=%u(%lluK) unmapped=%lluK "
-+					    "creates=%u imports=%u closes=%u create_fails=%u\n", live, kMaxBOs,
++					    "creates=%u imports=%u closes=%u create_fails=%u wc_view_fails=%u\n", live, kMaxBOs,
 +					    nCached, bCached >> 10, nWC, bWC >> 10, nSurf, bSurf >> 10, bOther >> 10,
-+					    sBoCreates, sBoImports, sBoCloses, sBoCreateFails);
++					    sBoCreates, sBoImports, sBoCloses, sBoCreateFails, sBoWcViewFails);
 +				}
  				submit_stat_account(tPre, tWait, mach_absolute_time() - tPost0, preBytes, postBytes, spinHit);
  			} else {
