@@ -1,0 +1,151 @@
+From: ios-ansuz
+Subject: [PATCH] Mali-G615: touched-page cache maintenance for imported buffer IOSurfaces
+
+With 0092 the BOs cost almost nothing (~100 KB maintained per submit); the
+remaining ~0.8 ms per GROUP_SUBMIT was the full clean of the imported
+IOSurfaces (two to three screen-sized surfaces, ~23 MB) before every job.
+
+- Imported buffer IOSurfaces (wired IOBufferMemoryDescriptor, default cache)
+  get a page list and the same referenced/modified tracking as BOs before a
+  submit. Other surfaces keep the full clean.
+- SweetFramebuffer::present reads buffer surfaces through the physical
+  aperture (per page-contiguous chunk, dc civac then memcpy) instead of the
+  kernel VA: the aperture is not tracked, so presenting a frame does not mark
+  the surface referenced and force a full clean before the next GPU job.
+- BOSTAT reports how many imported surfaces are tracked.
+
+diff --git a/iokit/Kernel/arm/AnsuzGPU.cpp b/iokit/Kernel/arm/AnsuzGPU.cpp
+index ce22d3a..9b6d586 100644
+--- a/iokit/Kernel/arm/AnsuzGPU.cpp
++++ b/iokit/Kernel/arm/AnsuzGPU.cpp
+@@ -317,8 +317,10 @@ ansuz_gpu_wc_enabled(void)
+  * through any tracked mapping since its last reset, so the CPU cannot hold lines of it (an access
+  * would have faulted and set the bit). After the job, only pages referenced meanwhile are
+  * invalidated. The kernel no longer touches these BOs through their kernel VA; if it does, the
+- * access faults and arm_fast_fault repairs it. Imported IOSurfaces keep full maintenance (the
+- * display path reads them through the kernel VA, possibly where faults are not allowed).
++ * access faults and arm_fast_fault repairs it. Imported buffer IOSurfaces (wired IOBMD, default
++ * cache) are tracked the same way: SweetFramebuffer::present reads them through the physical
++ * aperture, so presenting a frame does not mark its pages referenced. Other surfaces keep full
++ * maintenance.
+  */
+ static constexpr unsigned int kRefmodModified   = 0x01;     /* VM_MEM_MODIFIED */
+ static constexpr unsigned int kRefmodReferenced = 0x02;     /* VM_MEM_REFERENCED */
+@@ -411,7 +413,7 @@ bo_untrack(AnsuzBO *bo)
+ static ppnum_t *
+ bo_page_list(IOBufferMemoryDescriptor *md, uint64_t size, uint32_t *outN)
+ {
+-	uint32_t n = (uint32_t)(size / page_size);
++	uint32_t n = (uint32_t)((size + page_size - 1u) / page_size);
+ 	ppnum_t *pg = IONewData(ppnum_t, n);
+ 	if (pg == NULL) {
+ 		return NULL;
+@@ -1591,6 +1593,15 @@ AnsuzGPUUserClient::selImportIOSurface(struct panthor_import_iosurface *a)
+ 	fState->bos[slot].surface = s;
+ 	fState->bos[slot].size = (uint64_t)s->memory->getLength();
+ 	fState->bos[slot].flags = 0;
++	fState->bos[slot].tracked = false;
++	fState->bos[slot].npages = 0;
++	fState->bos[slot].pages = NULL;
++	{
++		IOBufferMemoryDescriptor *sbm = OSDynamicCast(IOBufferMemoryDescriptor, s->memory);
++		if (sbm != NULL && s->mapCache == kIOMapDefaultCache && ansuz_gpu_refmod_enabled()) {
++			fState->bos[slot].pages = bo_page_list(sbm, fState->bos[slot].size, &fState->bos[slot].npages);
++		}
++	}
+ 	a->handle = slot + 1u;
+ 	a->size = fState->bos[slot].size;
+ 	{
+@@ -1964,6 +1975,10 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 					continue;
+ 				}
+ 				if (fState->bos[b].surface != NULL) {
++					if (fState->bos[b].pages != NULL) {
++						preBytes += bo_pre_refmod(&fState->bos[b]);
++						continue;
++					}
+ 					uintptr_t kva = fState->bos[b].surface->kernelAddress();
+ 					if (kva != 0) {
+ 						m_dcache_clean((vm_offset_t)kva, (size_t)fState->bos[b].size);
+@@ -2083,7 +2098,7 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 				}
+ 				__asm__ volatile("dsb sy" ::: "memory");
+ 				if (sSubmitStat.n + 1u >= kSubmitStatEvery) {
+-					uint32_t live = 0, nCached = 0, nWC = 0, nSurf = 0;
++					uint32_t live = 0, nCached = 0, nWC = 0, nSurf = 0, nSurfTracked = 0;
+ 					uint64_t bCached = 0, bWC = 0, bSurf = 0, bOther = 0;
+ 					for (uint32_t c = 0; c < kMaxBOs; c++) {
+ 						const AnsuzBO *cb = &fState->bos[c];
+@@ -2094,6 +2109,9 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 						if (cb->surface != NULL) {
+ 							nSurf++;
+ 							bSurf += cb->size;
++							if (cb->pages != NULL) {
++								nSurfTracked++;
++							}
+ 						} else if (cb->cpuMapped) {
+ 							nCached++;
+ 							bCached += cb->size;
+@@ -2104,9 +2122,9 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 							bOther += cb->size;
+ 						}
+ 					}
+-					IOLog("ANSUZ GPU: BOSTAT live=%u/%u cached=%u(%lluK) wc=%u(%lluK) surf=%u(%lluK) unmapped=%lluK "
++					IOLog("ANSUZ GPU: BOSTAT live=%u/%u cached=%u(%lluK) wc=%u(%lluK) surf=%u(%lluK,tracked %u) unmapped=%lluK "
+ 					    "creates=%u imports=%u closes=%u create_fails=%u wc_view_fails=%u\n", live, kMaxBOs,
+-					    nCached, bCached >> 10, nWC, bWC >> 10, nSurf, bSurf >> 10, bOther >> 10,
++					    nCached, bCached >> 10, nWC, bWC >> 10, nSurf, bSurf >> 10, nSurfTracked, bOther >> 10,
+ 					    sBoCreates, sBoImports, sBoCloses, sBoCreateFails, sBoWcViewFails);
+ 				}
+ 				submit_stat_account(tPre, tWait, mach_absolute_time() - tPost0, preBytes, postBytes, spinHit);
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 29b870a..95f2de6 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -46,6 +46,7 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/IOTimerEventSource.h>
++extern "C" vm_map_address_t phystokv(uint64_t pa);   /* osfmk: physical aperture */
+ #include <IOKit/system.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/clock.h>
+@@ -432,7 +433,37 @@ AppleCLCD::present(const uint8_t *rec)
+ 		    s->memory == NULL || last > s->memory->getLength()) {
+ 			src = 0;
+ 		}
+-		if (src != 0 && bpe == 4) {
++		IOBufferMemoryDescriptor *sbm = OSDynamicCast(IOBufferMemoryDescriptor, s->memory);
++		if (src != 0 && bpe == 4 && sbm != NULL && s->mapCache == kIOMapDefaultCache) {
++			/*
++			 * Buffer surfaces: read through the physical aperture, not the kernel VA. The GPU driver
++			 * tracks CPU access to these pages with the pmap referenced/modified bits (AnsuzGPU,
++			 * ansuz_gpu_refmod); the aperture is not tracked, so presenting a frame does not mark its
++			 * pages referenced (which would cost a full clean before the next GPU job).
++			 */
++			for (int32_t y = 0; y < h; y++) {
++				uint64_t off = (uint64_t)s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4;
++				uint8_t *dst = (uint8_t *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4);
++				size_t left = (size_t)w * 4;
++				while (left > 0) {
++					IOByteCount seg = 0;
++					addr64_t pa = sbm->getPhysicalSegment((IOByteCount)off, &seg, kIOMemoryMapperNone);
++					if (pa == 0 || seg == 0) {
++						break;
++					}
++					size_t n = seg < left ? (size_t)seg : left;
++					vm_offset_t va = (vm_offset_t)phystokv((uint64_t)pa);
++					for (vm_offset_t l = va & ~(vm_offset_t)63u; l < va + n; l += 64u) {
++						__asm__ volatile("dc civac, %0" :: "r"(l) : "memory");
++					}
++					__asm__ volatile("dsb sy" ::: "memory");
++					memcpy(dst, (const void *)va, n);
++					dst += n;
++					off += n;
++					left -= n;
++				}
++			}
++		} else if (src != 0 && bpe == 4) {
+ 			for (int32_t y = 0; y < h; y++) {
+ 				/*
+ 				 * The GPU (Mali, non-coherent) may have written this surface: drop stale CPU cache
