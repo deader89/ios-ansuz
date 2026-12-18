@@ -1,0 +1,156 @@
+From: ios-ansuz
+Subject: [PATCH] Mali-G615: skip CPU cache maintenance for write-combined BOs, 4096-entry BO table, BOSTAT
+
+- Mesa sees Panthor driver version 1.5 (< 1.7), so it never requests cached
+  (WB_MMAP) mappings and never issues BO_SYNC: it expects write-combined BO
+  mappings, like Linux panthor. The cache mode of a user mapping comes from the
+  caller's IOConnectMapMemory64 options (mapClientMemory64 replaces the
+  kIOMapUserOptionsMask bits of *options), so libdrm-xnu (apply-panthor.py
+  step 8) maps such BOs write-combined and marks them at BO_CREATE with the
+  private flag bit 31. Those BOs skip the CPU cache maintenance around
+  GROUP_SUBMIT (SUBMITSTAT showed ~4.5 ms of ~5.6 ms per submit spent
+  flushing ~60 MB of mapped BOs). Unmarked BOs and imported IOSurfaces keep it.
+  BO creation now cleans+invalidates the kernel's cached alias after bzero.
+  boot-arg ansuz_gpu_wc=0 keeps the maintenance for every BO.
+- kMaxBOs 512 -> 4096: BO_CREATE failed with kIOReturnNoResources after the
+  table filled up, and Mesa then dropped draws (prepare_draw failed).
+- Log "ANSUZ GPU: BOSTAT" (live BOs by mapping kind and size, create/import/
+  close/fail counters) together with each SUBMITSTAT.
+
+diff --git a/iokit/Kernel/arm/AnsuzGPU.cpp b/iokit/Kernel/arm/AnsuzGPU.cpp
+index c6f9b20..ab78c76 100644
+--- a/iokit/Kernel/arm/AnsuzGPU.cpp
++++ b/iokit/Kernel/arm/AnsuzGPU.cpp
+@@ -214,7 +214,7 @@ struct AnsuzPTPage {
+ };
+ 
+ static constexpr uint32_t kMaxPTPages  = 256;
+-static constexpr uint32_t kMaxBOs      = 512;
++static constexpr uint32_t kMaxBOs      = 4096;
+ static constexpr uint32_t kMaxVMs      = 7;   /* hardware AS 1..7 */
+ static constexpr uint32_t kMaxGroups   = 7;   /* hardware CSG 0..6 */
+ static constexpr uint32_t kMaxQueues   = 4;
+@@ -227,9 +227,37 @@ struct AnsuzBO {
+ 	SweetSurface       *surface;   /* non-NULL if imported IOSurface */
+ 	uint64_t            size;
+ 	uint32_t            flags;
+-	bool                cpuMapped; /* user mapping handed out: CPU may read/write it */
++	bool                cpuMapped; /* cached user mapping handed out: needs CPU cache maintenance */
++	bool                wcMapped;  /* write-combined user mapping handed out: no maintenance needed */
+ };
+ 
++/*
++ * Mesa (Panthor driver version < 1.7 as reported by libdrm-xnu) never asks for cached mappings
++ * and never issues BO_SYNC: it expects every BO mapping to be write-combined, like Linux panthor.
++ * The cache mode of a user mapping is chosen by user space (IOUserClient::mapClientMemory64 takes
++ * the kIOMapCacheMask bits from the caller's IOConnectMapMemory64 options), so libdrm-xnu marks
++ * BOs it will map write-combined with kAnsuzBoUserWC at BO_CREATE. Only those skip the kernel's
++ * CPU cache maintenance around GROUP_SUBMIT; anything else keeps it (old user space stays correct).
++ * boot-arg ansuz_gpu_wc=0 keeps the maintenance for every BO.
++ */
++static constexpr uint32_t kPanthorBoWbMmap = 1u << 1;   /* DRM_PANTHOR_BO_WB_MMAP */
++static constexpr uint32_t kAnsuzBoUserWC   = 1u << 31;  /* private: user space maps this BO write-combined */
++static int
++ansuz_gpu_wc_enabled(void)
++{
++	static int sWC = -1;
++	if (sWC < 0) {
++		uint32_t v = 1;
++		PE_parse_boot_argn("ansuz_gpu_wc", &v, sizeof(v));
++		sWC = v ? 1 : 0;
++		IOLog("ANSUZ GPU: BO user mappings %s (ansuz_gpu_wc=%u)\n", sWC ? "write-combined" : "cached", v);
++	}
++	return sWC;
++}
++
++/* BO table counters, reported with SUBMITSTAT */
++static uint32_t sBoCreates, sBoImports, sBoCloses, sBoCreateFails;
++
+ struct AnsuzVM {
+ 	bool        used;
+ 	int         asSlot;            /* 1..7 */
+@@ -690,8 +718,13 @@ AnsuzGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
+ 			return kIOReturnNotFound;
+ 		}
+ 		bo->mem->retain();
+-		bo->cpuMapped = true;
+-		*options = 0;
++		if (bo->surface == NULL && ansuz_gpu_wc_enabled() &&
++		    (bo->flags & kAnsuzBoUserWC) != 0u && (bo->flags & kPanthorBoWbMmap) == 0u) {
++			bo->wcMapped = true;
++		} else {
++			bo->cpuMapped = true;
++		}
++		*options = 0;   /* the cache mode comes from the caller's map options */
+ 		*memory = bo->mem;
+ 		return kIOReturnSuccess;
+ 	});
+@@ -1240,6 +1273,7 @@ AnsuzGPUUserClient::selBoCreate(struct panthor_bo_create *a)
+ 		}
+ 	}
+ 	if (slot >= kMaxBOs || a->size == 0u) {
++		sBoCreateFails++;
+ 		return kIOReturnNoResources;
+ 	}
+ 	uint64_t aligned = (a->size + page_size - 1ULL) & ~(uint64_t)(page_size - 1ULL);
+@@ -1249,7 +1283,9 @@ AnsuzGPUUserClient::selBoCreate(struct panthor_bo_create *a)
+ 		return kIOReturnNoMemory;
+ 	}
+ 	bzero(md->getBytesNoCopy(), (size_t)aligned);
+-	m_dcache_clean((vm_offset_t)md->getBytesNoCopy(), (size_t)aligned);
++	/* clean+invalidate: no line of the kernel's cached alias may linger next to a WC user mapping */
++	m_dcache_flush((vm_offset_t)md->getBytesNoCopy(), (size_t)aligned);
++	sBoCreates++;
+ 	fState->bos[slot].used = true;
+ 	fState->bos[slot].mem = md;
+ 	fState->bos[slot].surface = NULL;
+@@ -1277,6 +1313,7 @@ AnsuzGPUUserClient::selGemClose(struct panthor_gem_close *a)
+ 		return kIOReturnBadArgument;
+ 	}
+ 	AnsuzBO *bo = &fState->bos[a->handle - 1u];
++	sBoCloses++;
+ 	if (bo->mem != NULL) {
+ 		bo->mem->release();
+ 	}
+@@ -1341,6 +1378,7 @@ AnsuzGPUUserClient::selImportIOSurface(struct panthor_import_iosurface *a)
+ 		return kIOReturnNoResources;
+ 	}
+ 	s->memory->retain();
++	sBoImports++;
+ 	fState->bos[slot].used = true;
+ 	fState->bos[slot].mem = s->memory;
+ 	fState->bos[slot].surface = s;
+@@ -1827,6 +1865,33 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 						}
+ 					}
+ 				}
++				if (sSubmitStat.n + 1u >= kSubmitStatEvery) {
++					uint32_t live = 0, nCached = 0, nWC = 0, nSurf = 0;
++					uint64_t bCached = 0, bWC = 0, bSurf = 0, bOther = 0;
++					for (uint32_t c = 0; c < kMaxBOs; c++) {
++						const AnsuzBO *cb = &fState->bos[c];
++						if (!cb->used) {
++							continue;
++						}
++						live++;
++						if (cb->surface != NULL) {
++							nSurf++;
++							bSurf += cb->size;
++						} else if (cb->cpuMapped) {
++							nCached++;
++							bCached += cb->size;
++						} else if (cb->wcMapped) {
++							nWC++;
++							bWC += cb->size;
++						} else {
++							bOther += cb->size;
++						}
++					}
++					IOLog("ANSUZ GPU: BOSTAT live=%u/%u cached=%u(%lluK) wc=%u(%lluK) surf=%u(%lluK) unmapped=%lluK "
++					    "creates=%u imports=%u closes=%u create_fails=%u\n", live, kMaxBOs,
++					    nCached, bCached >> 10, nWC, bWC >> 10, nSurf, bSurf >> 10, bOther >> 10,
++					    sBoCreates, sBoImports, sBoCloses, sBoCreateFails);
++				}
+ 				submit_stat_account(tPre, tWait, mach_absolute_time() - tPost0, preBytes, postBytes, spinHit);
+ 			} else {
+ 				g->state |= 1u; /* TIMEDOUT */

@@ -507,3 +507,72 @@ patch_file(
     "    pthread_mutex_unlock(&g_surf_lock);\n"
     "    if (i < 0) { close(fd); return -1; }\n",
 )
+
+# 8. Write-combined BO mappings (kernel patch 0091). The cache mode of an IOConnectMapMemory64 mapping comes from
+#    the caller's options (IOUserClient::mapClientMemory64 keeps the caller's kIOMapCacheMask bits), so map BOs
+#    write-combined here, which is what Mesa expects (Panthor < 1.7: no WB_MMAP, no BO_SYNC). libdrm marks such BOs
+#    at BO_CREATE with the private flag bit 31, so the kernel can skip its CPU cache maintenance for them, and asks
+#    vgpu for a write-combined mapping with token bit 32. Imported IOSurfaces and the FLUSH_ID page stay cached.
+patch_file(
+    "vgpu/vgpu_iokit.c",
+    "    kern_return_t kr = IOConnectMapMemory64(c->conn, (uint32_t)token, mach_task_self(), &addr, &len, kIOMapAnywhere);\n",
+    "#ifndef kIOMapWriteCombineCache\n"
+    "#define kIOMapWriteCombineCache 0x00000400   /* kIOWriteCombineCache << kIOMapCacheShift */\n"
+    "#endif\n"
+    "    // token bit 32: libdrm-xnu created this BO for a write-combined mapping (kernel patch 0091)\n"
+    "    uint32_t mopt = kIOMapAnywhere | ((token >> 32) & 1u ? kIOMapWriteCombineCache : 0u);\n"
+    "    token &= 0xffffffffu;\n"
+    "    kern_return_t kr = IOConnectMapMemory64(c->conn, (uint32_t)token, mach_task_self(), &addr, &len, mopt);\n"
+    "    if (kr != kIOReturnSuccess && mopt != kIOMapAnywhere) {\n"
+    "        static int wc_fail_log = 0;\n"
+    "        if (wc_fail_log++ < 4) ansuz_con_log(\"VMG: write-combined BO map failed, mapping cached: boot with ansuz_gpu_wc=0\\n\");\n"
+    "        addr = 0; len = size;\n"
+    "        kr = IOConnectMapMemory64(c->conn, (uint32_t)token, mach_task_self(), &addr, &len, kIOMapAnywhere);\n"
+    "    }\n",
+)
+patch_file(
+    "libdrm-xnu/src/xf86drm_xnu.c",
+    "int drmIoctl(int fd, unsigned long request, void *arg)\n",
+    "// BOs created for a write-combined mapping (kernel patch 0091): g_wc_fd[handle] == fd + 1.\n"
+    "#define ANSUZ_WC_MAX_HANDLE 4096u\n"
+    "static int g_wc_fd[ANSUZ_WC_MAX_HANDLE + 1];\n"
+    "\n"
+    "int drmIoctl(int fd, unsigned long request, void *arg)\n",
+)
+patch_file(
+    "libdrm-xnu/src/xf86drm_xnu.c",
+    "        int pr = vgpu_raw_ioctl(fd, psel, arg, psz);\n",
+    "        // Mark BOs that Mesa will map without WB_MMAP: the kernel then skips CPU cache maintenance for them, and\n"
+    "        // drmMap maps them write-combined. Bit 31 is private to libdrm-xnu <-> AnsuzGPU (patch 0091).\n"
+    "        uint32_t ansuz_wc_flag = 0;\n"
+    "        if (psel == AP_SEL_BO_CREATE && !strcmp(vgpu_backend_name(), \"iokit\")) {\n"
+    "            struct drm_panthor_bo_create *bc = (struct drm_panthor_bo_create *)arg;\n"
+    "            if (!(bc->flags & (DRM_PANTHOR_BO_WB_MMAP | DRM_PANTHOR_BO_NO_MMAP))) { ansuz_wc_flag = 1u << 31; bc->flags |= ansuz_wc_flag; }\n"
+    "        }\n"
+    "        if (psel == AP_SEL_GEM_CLOSE) {\n"
+    "            uint32_t ch = ((struct drm_gem_close *)arg)->handle;\n"
+    "            if (ch <= ANSUZ_WC_MAX_HANDLE && g_wc_fd[ch] == fd + 1) g_wc_fd[ch] = 0;\n"
+    "        }\n"
+    "        int pr = vgpu_raw_ioctl(fd, psel, arg, psz);\n"
+    "        if (ansuz_wc_flag) {\n"
+    "            struct drm_panthor_bo_create *bc = (struct drm_panthor_bo_create *)arg;\n"
+    "            bc->flags &= ~ansuz_wc_flag;\n"
+    "            if (pr == 0 && bc->handle <= ANSUZ_WC_MAX_HANDLE) g_wc_fd[bc->handle] = fd + 1;\n"
+    "        } else if (psel == AP_SEL_BO_CREATE && pr == 0) {\n"
+    "            uint32_t ch = ((struct drm_panthor_bo_create *)arg)->handle;\n"
+    "            if (ch <= ANSUZ_WC_MAX_HANDLE && g_wc_fd[ch] == fd + 1) g_wc_fd[ch] = 0;\n"
+    "        }\n",
+)
+patch_file(
+    "libdrm-xnu/src/xf86drm_xnu.c",
+    "    void *p = vgpu_mmap(fd, (uint64_t)handle, map_size);\n",
+    "    uint64_t map_token = (uint64_t)handle;\n"
+    "    if (handle <= ANSUZ_WC_MAX_HANDLE && g_wc_fd[handle] == fd + 1) map_token |= 1ull << 32;   // write-combined\n"
+    "    void *p = vgpu_mmap(fd, map_token, map_size);\n",
+)
+patch_file(
+    "libdrm-xnu/src/xf86drm_xnu.c",
+    "    map_cache_drop(fd, handle);     // before the close: IOConnectUnmapMemory64 needs the handle alive\n",
+    "    map_cache_drop(fd, handle);     // before the close: IOConnectUnmapMemory64 needs the handle alive\n"
+    "    if (handle <= ANSUZ_WC_MAX_HANDLE && g_wc_fd[handle] == fd + 1) g_wc_fd[handle] = 0;\n",
+)
