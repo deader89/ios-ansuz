@@ -1,0 +1,156 @@
+From: ios-ansuz
+Subject: [PATCH] SweetFB: start command-mode panel transfers on the panel's TE pulse
+
+The 0096 dump: DSI_MODE_CTRL=0 (command mode), DSI_TXRX_CTRL=0x0001023c
+(bit 9 EXT_TE_EN set by the bootloader), DSI_INTSTA=0x000b0016 with
+EXT_TE_RDY (bit 4) latched because interrupts are off and nothing clears
+it. A transfer (DSI_BUSY, bit 31) takes 6.9 ms and started right at the
+kick in both traces, so transfers never waited for TE: the write raced the
+panel's own refresh scan (a seam in scrolling content).
+
+- Before each panel transfer: wait for a running transfer to finish, clear
+  EXT_TE_RDY (written as 0), poll until the panel sets it again (at most
+  20 ms), then start the transfer.
+- The transfer is started after the GPU/display lock is dropped, so the TE
+  wait does not hold up GPU jobs.
+- At boot three TE waits are measured and logged; with no TE at all, or
+  when most waits time out, TE sync turns itself off. Boot-arg mtkdsi_te=0
+  disables it. Every 1000 transfers: waits, timeouts, average and max wait.
+- The 0096 register traces at the 120th and 900th copy are dropped (the
+  boot dump stays).
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index ba39038..98471e8 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -58,6 +58,9 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ #define MT6878_DISP_MUTEX0_PHYS         0x14001000ULL
+ #define MT6878_DSI_START_OFF            0x00u
+ #define MT6878_MUTEX0_EN_OFF            0x20u
++#define MT6878_DSI_INTSTA_OFF           0x0cu
++#define MT6878_DSI_EXT_TE_RDY           (1u << 4)   /* latched; cleared by writing 0 */
++#define MT6878_DSI_BUSY                 (1u << 31)
+ 
+ enum {
+ 	kSweetFBGetLayerDefaultSurface  = 3,
+@@ -142,6 +145,11 @@ public:
+ 	void flushMtkDsi();
+ 	void dumpMtkDsi(const char *tag);
+ 	void scanMtkDsi();
++	void kickMtkDsiTe();
++	int32_t waitMtkDsiTe(uint32_t timeoutUs);
++	bool          fTeSync;        /* wait for the panel's TE before a transfer */
++	uint32_t      fTeWaits, fTeTimeouts, fTeBusy, fTeMaxUs;
++	uint64_t      fTeSumUs;
+ };
+ 
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+@@ -222,6 +230,17 @@ AppleCLCD::start(IOService *provider)
+ 		fDsiRegs = ml_io_map(MT6878_DSI0_PHYS, 0x1000);
+ 		fMutexRegs = ml_io_map(MT6878_DISP_MUTEX0_PHYS, 0x1000);
+ 		dumpMtkDsi("boot");
++		uint32_t te = 1;
++		PE_parse_boot_argn("mtkdsi_te", &te, sizeof(te));
++		fTeSync = (te != 0);
++		if (fTeSync) {
++			int32_t a = waitMtkDsiTe(40000u), b = waitMtkDsiTe(40000u), c = waitMtkDsiTe(40000u);
++			IOLog("SWEET DSI: TE sync on (mtkdsi_te=1), TE waits at boot %d %d %d us\n", a, b, c);
++			if (a < 0 && b < 0 && c < 0) {
++				fTeSync = false;
++				IOLog("SWEET DSI: no TE seen, transfers start without TE sync\n");
++			}
++		}
+ 		if (fPixels != 0) {
+ 			bzero((void *)fPixels, (size_t)fRowBytes * fHeight);
+ 			flushMtkDsi();
+@@ -319,6 +338,69 @@ AppleCLCD::scanMtkDsi()
+ 	dumpMtkDsi("after");
+ }
+ 
++/*
++ * Command-mode panel: start the transfer right after the panel's tearing-effect pulse, so the
++ * 6.9 ms write stays ahead of the panel's own refresh scan (no seam in moving content). The
++ * bootloader enabled external TE (DSI_TXRX_CTRL bit 9) but the TE-ready flag stays latched, so
++ * the hardware never waits: clear it and wait for the next pulse. Returns us waited, -1 on timeout.
++ */
++int32_t
++AppleCLCD::waitMtkDsiTe(uint32_t timeoutUs)
++{
++	volatile uint32_t *sta = (volatile uint32_t *)(fDsiRegs + MT6878_DSI_INTSTA_OFF);
++	*sta = *sta & ~MT6878_DSI_EXT_TE_RDY;
++	__builtin_arm_dsb(0xf);
++	uint64_t t0 = mach_absolute_time(), ns;
++	for (;;) {
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		uint32_t us = (uint32_t)(ns / 1000u);
++		if (*sta & MT6878_DSI_EXT_TE_RDY) {
++			return (int32_t)us;
++		}
++		if (us >= timeoutUs) {
++			return -1;
++		}
++		IODelay(10);
++	}
++}
++
++void
++AppleCLCD::kickMtkDsiTe()
++{
++	if (!fMtkDsiFlush || !fDsiRegs || !fMutexRegs) {
++		return;
++	}
++	if (fTeSync) {
++		volatile uint32_t *sta = (volatile uint32_t *)(fDsiRegs + MT6878_DSI_INTSTA_OFF);
++		if (*sta & MT6878_DSI_BUSY) {
++			fTeBusy++;      /* previous transfer still running: wait for it, then for TE */
++			for (uint32_t i = 0; i < 2000u && (*sta & MT6878_DSI_BUSY); i++) {
++				IODelay(10);
++			}
++		}
++		int32_t us = waitMtkDsiTe(20000u);
++		fTeWaits++;
++		if (us < 0) {
++			fTeTimeouts++;
++		} else {
++			fTeSumUs += (uint32_t)us;
++			if ((uint32_t)us > fTeMaxUs) {
++				fTeMaxUs = (uint32_t)us;
++			}
++		}
++		if ((fTeWaits % 1000u) == 0) {
++			IOLog("SWEET DSI: TE waits %u, timeouts %u, busy %u, avg %llu us, max %u us\n", fTeWaits,
++			    fTeTimeouts, fTeBusy, fTeSumUs / (fTeWaits - fTeTimeouts ? fTeWaits - fTeTimeouts : 1),
++			    fTeMaxUs);
++		}
++		if (fTeTimeouts >= 20u && fTeTimeouts * 2u > fTeWaits) {
++			fTeSync = false;
++			IOLog("SWEET DSI: TE lost (%u of %u timed out), TE sync off\n", fTeTimeouts, fTeWaits);
++		}
++	}
++	flushMtkDsi();
++}
++
+ void
+ AppleCLCD::flushMtkDsi()
+ {
+@@ -419,6 +501,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		sweet_gpu_display_lock();
+ 		fb->present(rec);
+ 		sweet_gpu_display_unlock();
++		fb->kickMtkDsiTe();
+ 		/* Frame on the panel: this swap and every earlier one are complete (SwapWait). */
+ 		IOLockLock(fb->fLock);
+ 		memcpy(&fb->fShownID, rec + 0x50, 4);   /* swap id */
+@@ -613,11 +696,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 		s->release();
+ 	}
+-	if (fPresents == 120u || fPresents == 900u) {
+-		scanMtkDsi();       /* diagnostics: 60 ms register trace around one transfer */
+-	} else {
+-		flushMtkDsi();
+-	}
++	/* The transfer is started by vsyncFired after the GPU/display lock is dropped (TE wait). */
+ }
+ 
+ bool
