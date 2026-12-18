@@ -1,0 +1,179 @@
+From: ios-ansuz
+Subject: [PATCH] SweetFB: copy a frame to the panel only when the GPU is quiet
+
+0094 keeps the panel copy out of a running GPU job, but a frame is ~10 GPU
+jobs (26k jobs for ~2.5k swaps) and the swap can arrive before the frame's
+last jobs ran, so the copy could still land between two jobs of one frame
+(a single line during swipes).
+
+- sweet_gpu_job_begin/end wrap a GPU job (the 0094 lock plus a job count
+  and the time the last job ended).
+- A due panel copy waits until the GPU has been idle for 4 ms, retried on
+  every 60 Hz tick; after 4 deferred ticks it copies anyway.
+- The 1000-swaps log line adds presents, deferred and forced copies and how
+  many GPU jobs started between the swap and its copy (0, 1-3, 4+).
+
+diff --git a/iokit/Kernel/arm/AnsuzGPU.cpp b/iokit/Kernel/arm/AnsuzGPU.cpp
+index eb8d1e5..73f8819 100644
+--- a/iokit/Kernel/arm/AnsuzGPU.cpp
++++ b/iokit/Kernel/arm/AnsuzGPU.cpp
+@@ -2004,7 +2004,7 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 			rbIn[0] = qu->insert;
+ 			m_dcache_clean(qu->rbInCpuVa, GPU_PAGE_SZ);
+ 			/* No panel copy while the job runs (it may write a surface being presented). */
+-			sweet_gpu_display_lock();
++			sweet_gpu_job_begin();
+ 			m_wr32(hw->doorbells, (uint32_t)qu->doorbell * 0x10000u, 1u);
+ 
+ 			static uint32_t sSubmitLogs = 0;
+@@ -2041,7 +2041,7 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 				}
+ 				IOSleep(1);
+ 			}
+-			sweet_gpu_display_unlock();
++			sweet_gpu_job_end();
+ 			uint64_t tWait = mach_absolute_time() - tWait0;
+ 			if (ok) {
+ 				uint64_t tPost0 = mach_absolute_time(), postBytes = 0;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 1d04ee8..a653593 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -120,6 +120,10 @@ public:
+ 	uint32_t      fSwapID;
+ 	uint32_t      fShownID;       /* last swap copied to the panel (or superseded) */
+ 	uint32_t      fSwapWaits, fSwapWaitTimeouts;
++	uint32_t      fSwapJobs;      /* GPU jobs started when the pending swap came in */
++	bool          fFlushDue;      /* a panel copy is due, waiting for the GPU to go quiet */
++	uint32_t      fDeferTicks;
++	uint32_t      fPresents, fDeferred, fForced, fJobs0, fJobs13, fJobs4;
+ 	bool          fConsolePaused;
+ 	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
+ 	bool          fDirty;
+@@ -284,7 +288,39 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		return;
+ 	}
+ 	bool tick = (count % fb->fFlushTicks) == 0;
+-	bool flush = fb->fDirty && tick;
++	/*
++	 * Copy a due frame only when the GPU has been idle for 4 ms: a frame is ~10 GPU jobs and
++	 * the swap may come in before its last ones ran. Retry every 60 Hz tick, copy anyway after 4.
++	 */
++	static uint64_t sQuiet = 0;
++	if (sQuiet == 0) {
++		nanoseconds_to_absolutetime(4ull * NSEC_PER_MSEC, &sQuiet);
++	}
++	if (fb->fDirty && tick) {
++		fb->fFlushDue = true;
++	}
++	bool quiet = sweet_gpu_idle_for(sQuiet);
++	bool flush = fb->fDirty && fb->fFlushDue && (quiet || fb->fDeferTicks >= 4u);
++	if (fb->fDirty && fb->fFlushDue && !flush) {
++		fb->fDeferTicks++;
++		fb->fDeferred++;
++	}
++	if (flush) {
++		uint32_t jobs = sweet_gpu_jobs_started() - fb->fSwapJobs;
++		fb->fPresents++;
++		if (!quiet) {
++			fb->fForced++;
++		}
++		if (jobs == 0) {
++			fb->fJobs0++;
++		} else if (jobs < 4u) {
++			fb->fJobs13++;
++		} else {
++			fb->fJobs4++;
++		}
++		fb->fFlushDue = false;
++		fb->fDeferTicks = 0;
++	}
+ 	bool console_tick = !fb->fConsolePaused && tick;
+ 	uint8_t *rec = NULL;
+ 	if (flush) {
+@@ -354,10 +390,12 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	IOLockLock(fLock);
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ 	fDirty = true;
++	fSwapJobs = sweet_gpu_jobs_started();
+ 	IOLockUnlock(fLock);
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
+-		IOLog("SWEET FB: %llu swaps, swap waits %u (timeouts %u)\n", sweet_fb_swap_count,
+-		    fSwapWaits, fSwapWaitTimeouts);
++		IOLog("SWEET FB: %llu swaps, swap waits %u (timeouts %u), presents %u deferred %u forced %u, "
++		    "gpu jobs after swap 0:%u 1-3:%u 4+:%u\n", sweet_fb_swap_count, fSwapWaits,
++		    fSwapWaitTimeouts, fPresents, fDeferred, fForced, fJobs0, fJobs13, fJobs4);
+ 	}
+ }
+ 
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 61c0c6b..c649461 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -39,6 +39,7 @@
+ #include <libkern/c++/OSNumber.h>
+ #include <libkern/c++/OSUnserialize.h>
+ #include <sys/proc.h>
++#include <kern/clock.h>
+ 
+ enum {
+ 	kSweetSurfaceCreate             = 0,
+@@ -215,6 +216,38 @@ sweet_gpu_display_unlock(void)
+ 	IOLockUnlock(sweet_gpu_display_mutex);
+ }
+ 
++static volatile uint32_t sweet_gpu_started;
++static volatile uint32_t sweet_gpu_running;
++static volatile uint64_t sweet_gpu_last_end;
++
++void
++sweet_gpu_job_begin(void)
++{
++	sweet_gpu_display_lock();
++	sweet_gpu_started++;
++	sweet_gpu_running = 1;
++}
++
++void
++sweet_gpu_job_end(void)
++{
++	sweet_gpu_last_end = mach_absolute_time();
++	sweet_gpu_running = 0;
++	sweet_gpu_display_unlock();
++}
++
++uint32_t
++sweet_gpu_jobs_started(void)
++{
++	return sweet_gpu_started;
++}
++
++bool
++sweet_gpu_idle_for(uint64_t abstime)
++{
++	return sweet_gpu_running == 0 && mach_absolute_time() - sweet_gpu_last_end >= abstime;
++}
++
+ static SweetSurface *
+ sweet_surface_alloc(void)
+ {
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 3520e80..032e847 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -57,6 +57,15 @@ SweetSurface *sweet_surface_copy(uint32_t id);
+ void sweet_gpu_display_lock(void);
+ void sweet_gpu_display_unlock(void);
+ 
++/*
++ * A GPU job: takes the lock above and counts the job. A frame is many jobs (~10), so the
++ * framebuffer copies only when the GPU has been idle for a while (between frames).
++ */
++void     sweet_gpu_job_begin(void);
++void     sweet_gpu_job_end(void);
++uint32_t sweet_gpu_jobs_started(void);
++bool     sweet_gpu_idle_for(uint64_t abstime);
++
+ /*
+  * Publish physical memory (the panel framebuffer) as a surface. Returns a
+  * retained surface that stays in the id table until released by the caller
