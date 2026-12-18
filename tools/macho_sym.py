@@ -1,7 +1,8 @@
-import struct, sys, bisect
+#!/usr/bin/env python3
 """Symbolize a crash pc/backtrace against a Mach-O (arm64) symbol table.
 Usage: macho_sym.py MACHO PC [BT...]  (hex addresses, unslid)
 """
+import struct, sys, bisect
 path, pc, *bt = sys.argv[1:]
 pc = int(pc, 16); bt = [int(x, 16) for x in bt]
 d = open(path, 'rb').read()
