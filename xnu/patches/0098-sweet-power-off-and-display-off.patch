@@ -1,0 +1,122 @@
+From: ios-ansuz
+Subject: [PATCH] SWEET: power off and restart through PSCI; instant display off
+
+- Power off did nothing: iOS shut down cleanly (launchd teardown,
+  unmount), then XNU printed "CPU halted" and spun with the screen on,
+  because no PE_halt_restart handler was registered. The platform expert
+  now registers one: kPEHaltCPU calls PSCI SYSTEM_OFF, kPERestartCPU calls
+  PSCI SYSTEM_RESET with a TOPRGU watchdog reset as fallback. Panics are
+  unchanged.
+- Display off (power button) lagged about a second: the fade read the
+  write-combined panel memory back seven times. It now clears to black at
+  once and starts one transfer.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 98471e8..a4e85d7 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -435,19 +435,15 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
+ 	}
+ 	if (fb->fPowerOff) {
+-		/* Fade out: halve every channel each vsync, then black, then idle. */
++		/*
++		 * Black at once, then idle. (The old fade read the write-combined panel memory back
++		 * seven times, ~10 MB uncached each, so going black lagged by about a second.)
++		 */
+ 		uint32_t step = fb->fFadeStep;
+-		if (step <= 6) {
+-			fb->fFadeStep = step + 1;
+-		}
++		fb->fFadeStep = 1;
+ 		IOLockUnlock(fb->fLock);
+-		if (step <= 6) {
+-			for (uint32_t y = 0; y < fb->fHeight; y++) {
+-				volatile uint32_t *row = (volatile uint32_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes);
+-				for (uint32_t x = 0; x < fb->fWidth; x++) {
+-					row[x] = step < 6 ? (row[x] >> 1) & 0x7f7f7f7f : 0;
+-				}
+-			}
++		if (step == 0) {
++			bzero((void *)fb->fPixels, (size_t)fb->fRowBytes * fb->fHeight);
+ 			fb->flushMtkDsi();
+ 		}
+ 		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+index 0631685..4cfc8c9 100644
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -9,6 +9,7 @@
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOLib.h>
++#include <pexpert/pexpert.h>
+ 
+ class SweetPlatformExpert : public IODTPlatformExpert {
+ 	OSDeclareDefaultStructors(SweetPlatformExpert);
+@@ -22,6 +23,54 @@ public:
+ 
+ OSDefineMetaClassAndStructors(SweetPlatformExpert, IODTPlatformExpert);
+ 
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++#define SWEET_PSCI_SYSTEM_OFF   0x84000008ULL
++#define SWEET_PSCI_SYSTEM_RESET 0x84000009ULL
++#define MT6878_TOPRGU_PA        0x1c00a000ULL   /* watchdog: MODE 0x00, SWRST 0x14 */
++
++static vm_offset_t sweet_toprgu;
++
++/* SMCCC 1.0 call to the firmware (ATF); returns only on failure. */
++static int32_t
++sweet_psci_call(uint64_t fn)
++{
++	register uint64_t x0 __asm__("x0") = fn;
++	__asm__ volatile("smc #0" : "+r"(x0) : :
++	    "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
++	    "x14", "x15", "x16", "x17", "cc", "memory");
++	return (int32_t)x0;
++}
++
++/*
++ * Shutdown and restart: without a handler XNU only prints "CPU halted" and spins, so the
++ * phone stays on. Power off through PSCI SYSTEM_OFF (the firmware switches the PMIC off);
++ * restart through PSCI SYSTEM_RESET, falling back to a TOPRGU watchdog software reset.
++ * Panics keep their current behaviour (stop with the panic on screen).
++ */
++static int
++sweet_halt_restart(unsigned int type)
++{
++	if (type == kPEHaltCPU) {
++		int32_t rc = sweet_psci_call(SWEET_PSCI_SYSTEM_OFF);
++		kprintf("SWEET: PSCI SYSTEM_OFF returned %d\n", rc);
++		return -1;
++	}
++	if (type == kPERestartCPU) {
++		int32_t rc = sweet_psci_call(SWEET_PSCI_SYSTEM_RESET);
++		kprintf("SWEET: PSCI SYSTEM_RESET returned %d, watchdog reset\n", rc);
++		if (sweet_toprgu != 0) {
++			*(volatile uint32_t *)(sweet_toprgu + 0x00u) = 0x22000014u;
++			*(volatile uint32_t *)(sweet_toprgu + 0x14u) = 0x1209u;
++			for (;;) {
++				__asm__ volatile ("wfi");
++			}
++		}
++		return -1;
++	}
++	return 0;
++}
++
+ bool
+ SweetPlatformExpert::start(IOService *provider)
+ {
+@@ -30,7 +79,9 @@ SweetPlatformExpert::start(IOService *provider)
+ 		return false;
+ 	}
+ 	registerService();
+-	IOLog("SWEET: platform expert registered\n");
++	sweet_toprgu = ml_io_map(MT6878_TOPRGU_PA, 0x100);
++	PE_halt_restart = &sweet_halt_restart;
++	IOLog("SWEET: platform expert registered (power off: PSCI SYSTEM_OFF, restart: SYSTEM_RESET)\n");
+ 	return true;
+ }
+ 
