@@ -1,0 +1,137 @@
+From: ios-ansuz
+Subject: [PATCH] SweetFB: read-only DSI/mutex register diagnostics for TE sync
+
+The remaining single line while scrolling is panel tearing: flushMtkDsi
+starts a command-mode transfer without waiting for the panel's tearing
+effect (TE) signal. To find the TE configuration and status bits:
+
+- At boot, log DSI0 0x000-0x2fc and DISP_MUTEX 0x000-0x0fc as the
+  bootloader left them.
+- At the 120th and 900th panel copy, poll DSI0 0x000-0x2fc for 60 ms,
+  start the transfer at 10 ms, and log every register change with its time
+  (up to 12 per register, 256 in total), then dump the registers again.
+
+Nothing is written except the usual transfer start.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index a653593..ba39038 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -140,6 +140,8 @@ public:
+ 	void swap(const uint8_t *rec);
+ 	void present(const uint8_t *rec);
+ 	void flushMtkDsi();
++	void dumpMtkDsi(const char *tag);
++	void scanMtkDsi();
+ };
+ 
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+@@ -219,6 +221,7 @@ AppleCLCD::start(IOService *provider)
+ 	if (fMtkDsiFlush) {
+ 		fDsiRegs = ml_io_map(MT6878_DSI0_PHYS, 0x1000);
+ 		fMutexRegs = ml_io_map(MT6878_DISP_MUTEX0_PHYS, 0x1000);
++		dumpMtkDsi("boot");
+ 		if (fPixels != 0) {
+ 			bzero((void *)fPixels, (size_t)fRowBytes * fHeight);
+ 			flushMtkDsi();
+@@ -235,6 +238,87 @@ AppleCLCD::start(IOService *provider)
+ 	return true;
+ }
+ 
++/*
++ * Read-only diagnostics for tearing-effect (TE) sync: dump the DSI0 and DISP_MUTEX registers
++ * as the bootloader left them, and record every register change around one panel transfer.
++ */
++#define SWEET_DSI_DUMP_WORDS    192u    /* DSI0 0x000-0x2fc */
++#define SWEET_MUTEX_DUMP_WORDS  64u     /* DISP_MUTEX 0x000-0x0fc */
++
++void
++AppleCLCD::dumpMtkDsi(const char *tag)
++{
++	if (!fDsiRegs || !fMutexRegs) {
++		return;
++	}
++	for (uint32_t i = 0; i < SWEET_DSI_DUMP_WORDS; i += 8u) {
++		volatile uint32_t *r = (volatile uint32_t *)(fDsiRegs + 4u * i);
++		IOLog("SWEET DSI %s %03x: %08x %08x %08x %08x %08x %08x %08x %08x\n", tag, 4u * i,
++		    r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
++	}
++	for (uint32_t i = 0; i < SWEET_MUTEX_DUMP_WORDS; i += 8u) {
++		volatile uint32_t *r = (volatile uint32_t *)(fMutexRegs + 4u * i);
++		IOLog("SWEET MUTEX %s %03x: %08x %08x %08x %08x %08x %08x %08x %08x\n", tag, 4u * i,
++		    r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
++	}
++}
++
++void
++AppleCLCD::scanMtkDsi()
++{
++	struct ev { uint32_t us, off, val; };
++	static uint32_t snap[SWEET_DSI_DUMP_WORDS];
++	static uint8_t  nper[SWEET_DSI_DUMP_WORDS];     /* events kept per register (max 12) */
++	static struct ev evs[256];
++	uint32_t nev = 0, lost = 0, polls = 0, kickUs = 0;
++	if (!fDsiRegs || !fMutexRegs) {
++		flushMtkDsi();
++		return;
++	}
++	volatile uint32_t *r = (volatile uint32_t *)fDsiRegs;
++	for (uint32_t i = 0; i < SWEET_DSI_DUMP_WORDS; i++) {
++		snap[i] = r[i];
++		nper[i] = 0;
++	}
++	uint64_t t0 = mach_absolute_time(), now, ns;
++	bool kicked = false;
++	for (;;) {
++		now = mach_absolute_time();
++		absolutetime_to_nanoseconds(now - t0, &ns);
++		uint32_t us = (uint32_t)(ns / 1000u);
++		if (us >= 60000u) {
++			break;
++		}
++		if (!kicked && us >= 10000u) {
++			flushMtkDsi();
++			kicked = true;
++			kickUs = us;
++		}
++		polls++;
++		for (uint32_t i = 0; i < SWEET_DSI_DUMP_WORDS; i++) {
++			uint32_t v = r[i];
++			if (v != snap[i]) {
++				snap[i] = v;
++				if (nev < 256u && nper[i] < 12u) {
++					nper[i]++;
++					evs[nev].us = us;
++					evs[nev].off = 4u * i;
++					evs[nev].val = v;
++					nev++;
++				} else {
++					lost++;
++				}
++			}
++		}
++	}
++	IOLog("SWEET DSI scan: kick at %u us, %u polls in 60 ms, %u changes (%u not kept)\n", kickUs,
++	    polls, nev + lost, lost);
++	for (uint32_t i = 0; i < nev; i++) {
++		IOLog("SWEET DSI scan %6u us %03x = %08x\n", evs[i].us, evs[i].off, evs[i].val);
++	}
++	dumpMtkDsi("after");
++}
++
+ void
+ AppleCLCD::flushMtkDsi()
+ {
+@@ -529,7 +613,11 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 		s->release();
+ 	}
+-	flushMtkDsi();
++	if (fPresents == 120u || fPresents == 900u) {
++		scanMtkDsi();       /* diagnostics: 60 ms register trace around one transfer */
++	} else {
++		flushMtkDsi();
++	}
+ }
+ 
+ bool
