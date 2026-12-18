@@ -1,0 +1,144 @@
+From: ios-ansuz
+Subject: [PATCH] Mali-G615: drop after-job maintenance; dump GPUEB gpufreq status
+
+- The after-job step (an AS FLUSH_MEM plus a refmod scan of every tracked
+  BO) cost ~0.3 ms per GROUP_SUBMIT (~3 ms per frame at ~10 jobs a frame)
+  and found nothing to invalidate in thousands of jobs (avg_kb post=0); the
+  job's ring already cleans+invalidates the GPU L2 before it signals. Off by
+  default, boot-arg ansuz_gpu_post=1 restores it.
+- The kernel never sets a GPU OPP: it only powers the GPU on through GPUEB.
+  Log the non-zero words of the gpufreq shared status (0x7fe70000, 16 KiB)
+  at boot and at the first four SUBMITSTATs, to find the current frequency
+  and the OPP table before trying to raise the clock. Read-only.
+
+diff --git a/bsd/dev/ansuz_gpu.c b/bsd/dev/ansuz_gpu.c
+index 21838bd..d831c9a 100644
+--- a/bsd/dev/ansuz_gpu.c
++++ b/bsd/dev/ansuz_gpu.c
+@@ -842,6 +842,45 @@ ansuz_gpu_alloc_as0_page(uint64_t *out_gpu_va, vm_offset_t *out_cpu_va)
+ 	return 0;
+ }
+ 
++/*
++ * GPUEB gpufreq shared status (16 KiB at 0x7fe70000, registered with CMD 0): read-only dump of
++ * its non-zero words, to find the current GPU OPP/frequency and the OPP table before any
++ * frequency change is attempted.
++ */
++static vm_offset_t g_gpufreq_shmem;
++
++void ansuz_gpu_freq_dump(const char *tag);
++void
++ansuz_gpu_freq_dump(const char *tag)
++{
++	if (g_gpufreq_shmem == 0) {
++		return;
++	}
++	uint32_t shown = 0, nonzero = 0;
++	char line[160];
++	int len = 0;
++	for (uint32_t off = 0; off < 0x4000u; off += 4u) {
++		uint32_t v = g_rd32(g_gpufreq_shmem, off);
++		if (v == 0u) {
++			continue;
++		}
++		nonzero++;
++		if (shown >= 160u) {
++			continue;
++		}
++		shown++;
++		len += snprintf(line + len, sizeof(line) - (size_t)len, " %03x=%08x", off, v);
++		if (len > 120) {
++			printf("ANSUZ GPUFREQ %s:%s\n", tag, line);
++			len = 0;
++		}
++	}
++	if (len > 0) {
++		printf("ANSUZ GPUFREQ %s:%s\n", tag, line);
++	}
++	printf("ANSUZ GPUFREQ %s: %u non-zero words, %u shown\n", tag, nonzero, shown);
++}
++
+ int
+ ansuz_gpu_probe(void)
+ {
+@@ -876,6 +915,8 @@ ansuz_gpu_probe(void)
+ 	}
+ 	(void)gpueb_send_cmd(mbox, ctrl, CMD_ACTIVE_SLEEP_CONTROL, 0u, 1u, 0u, 0u, NULL);
+ 	gpu_msleep(10);
++	g_gpufreq_shmem = shmem;
++	ansuz_gpu_freq_dump("boot");
+ 
+ 	uint32_t gpu_id   = g_rd32(mali, MALI_GPU_ID);
+ 	uint32_t l2_feat  = g_rd32(mali, MALI_L2_FEATURES);
+diff --git a/iokit/Kernel/arm/AnsuzGPU.cpp b/iokit/Kernel/arm/AnsuzGPU.cpp
+index 73f8819..531e298 100644
+--- a/iokit/Kernel/arm/AnsuzGPU.cpp
++++ b/iokit/Kernel/arm/AnsuzGPU.cpp
+@@ -40,6 +40,7 @@ extern "C" {
+ 		uint32_t    ready;
+ 	};
+ 	struct ansuz_gpu_hw *ansuz_gpu_get_hw(void);
++	void ansuz_gpu_freq_dump(const char *tag);   /* bsd/dev/ansuz_gpu.c: GPUEB gpufreq status */
+ 	/* osfmk (MACH_KERNEL_PRIVATE): page reference/modify tracking and the physical aperture */
+ 	unsigned int pmap_get_refmod(ppnum_t pn);
+ 	void pmap_clear_refmod_options(ppnum_t pn, unsigned int mask, unsigned int options, void *arg);
+@@ -193,6 +194,13 @@ submit_stat_account(uint64_t pre, uint64_t wait, uint64_t post, uint64_t preByte
+ 	}
+ 	if (sSubmitStat.n >= kSubmitStatEvery) {
+ 		uint32_t n = sSubmitStat.n;
++		{
++			static uint32_t sFreqDumps = 0;
++			if (sFreqDumps < 4u) {
++				sFreqDumps++;
++				ansuz_gpu_freq_dump("busy");
++			}
++		}
+ 		IOLog("ANSUZ GPU: SUBMITSTAT n=%u avg_us pre=%llu wait=%llu post=%llu max_wait_us=%llu "
+ 		    "avg_kb pre=%llu post=%llu spin=%u/%u\n", n,
+ 		    abs_to_us(sSubmitStat.pre) / n, abs_to_us(sSubmitStat.wait) / n, abs_to_us(sSubmitStat.post) / n,
+@@ -326,6 +334,25 @@ static constexpr unsigned int kRefmodModified   = 0x01;     /* VM_MEM_MODIFIED *
+ static constexpr unsigned int kRefmodReferenced = 0x02;     /* VM_MEM_REFERENCED */
+ static constexpr unsigned int kPmapOptFFWired   = 0x10000;  /* PMAP_OPTIONS_FF_WIRED */
+ 
++static int
++ansuz_gpu_post_enabled(void)
++{
++	/*
++	 * After-job maintenance: an AS FLUSH_MEM and a refmod scan of every tracked BO. The job's
++	 * own ring already cleans+invalidates the GPU L2 before it signals, and the scan found
++	 * nothing to invalidate in thousands of jobs (avg_kb post=0) while costing ~0.3 ms per
++	 * job, so it is off by default (boot-arg ansuz_gpu_post=1 restores it).
++	 */
++	static int sPost = -1;
++	if (sPost < 0) {
++		uint32_t v = 0;
++		PE_parse_boot_argn("ansuz_gpu_post", &v, sizeof(v));
++		sPost = v ? 1 : 0;
++		IOLog("ANSUZ GPU: after-job cache maintenance %s (ansuz_gpu_post=%u)\n", sPost ? "on" : "off", v);
++	}
++	return sPost;
++}
++
+ static int
+ ansuz_gpu_refmod_enabled(void)
+ {
+@@ -2047,7 +2074,7 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 				uint64_t tPost0 = mach_absolute_time(), postBytes = 0;
+ 				/* Unconditionally clean+invalidate Mali-G615 L2 for this AS into DRAM */
+ 				AnsuzVM *vm = (g->vmId > 0u && g->vmId <= kMaxVMs) ? &fState->vms[g->vmId - 1u] : NULL;
+-				if (vm != NULL && vm->asSlot >= 0) {
++				if (vm != NULL && vm->asSlot >= 0 && ansuz_gpu_post_enabled()) {
+ 					uint32_t base = MALI_AS_BASE((uint32_t)vm->asSlot);
+ 					m_wr32(hw->mali, base + MALI_AS_LOCKADDR_LO, 47u);
+ 					m_wr32(hw->mali, base + MALI_AS_LOCKADDR_HI, 0u);
+@@ -2089,7 +2116,9 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 						}
+ 					} else if (fState->bos[b].mem != NULL && fState->bos[b].cpuMapped) {
+ 						if (fState->bos[b].pages != NULL && fState->bos[b].tracked) {
+-							postBytes += bo_post_refmod(&fState->bos[b]);
++							if (ansuz_gpu_post_enabled()) {
++								postBytes += bo_post_refmod(&fState->bos[b]);
++							}
+ 							continue;
+ 						}
+ 						IOBufferMemoryDescriptor *bmd = OSDynamicCast(IOBufferMemoryDescriptor, fState->bos[b].mem);
