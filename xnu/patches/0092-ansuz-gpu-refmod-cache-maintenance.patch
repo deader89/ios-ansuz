@@ -1,0 +1,286 @@
+From: ios-ansuz
+Subject: [PATCH] Mali-G615: cache maintenance only for pages the CPU touched; WC off by default
+
+SUBMITSTAT/BOSTAT (00ef498, ansuz_gpu_wc=0): ~400 live BOs, 40-70 MB of
+client-mapped BOs plus two 11 MB surfaces; ~3.5 ms of ~4 ms per GROUP_SUBMIT
+went to cleaning ~65 MB before and invalidating ~45 MB after every job.
+
+- Track CPU access per page with XNU's referenced/modified bits. Before a
+  submit, every page of a client-mapped BO whose bits are set has its
+  tracking reset (pmap_clear_refmod_options with PMAP_OPTIONS_FF_WIRED: every
+  mapping, the kernel's wired one included, loses AF and write permission,
+  TLBs flushed) and is then cleaned+invalidated through the physical
+  aperture. Pages without the bits cannot hold CPU cache lines: any access
+  through a tracked mapping faults and sets the bits first. After the job only
+  pages referenced meanwhile are invalidated. New user mappings disarm the BO
+  (one full pass on the next submit). BO_SYNC uses the physical aperture too;
+  BOs re-arm their kernel mapping (one read per page) before being freed.
+  Imported IOSurfaces keep full maintenance. boot-arg ansuz_gpu_refmod=0
+  restores whole-BO maintenance.
+- ansuz_gpu_wc now defaults to 0: WC CPU mappings of BO pages hung iOS both
+  ways they were tried (d1beb1f user-requested, 00ef498 physical view).
+
+diff --git a/iokit/Kernel/arm/AnsuzGPU.cpp b/iokit/Kernel/arm/AnsuzGPU.cpp
+index 99daf50..ce22d3a 100644
+--- a/iokit/Kernel/arm/AnsuzGPU.cpp
++++ b/iokit/Kernel/arm/AnsuzGPU.cpp
+@@ -40,6 +40,10 @@ extern "C" {
+ 		uint32_t    ready;
+ 	};
+ 	struct ansuz_gpu_hw *ansuz_gpu_get_hw(void);
++	/* osfmk (MACH_KERNEL_PRIVATE): page reference/modify tracking and the physical aperture */
++	unsigned int pmap_get_refmod(ppnum_t pn);
++	void pmap_clear_refmod_options(ppnum_t pn, unsigned int mask, unsigned int options, void *arg);
++	vm_map_address_t phystokv(uint64_t pa);
+ 	int ansuz_gpu_alloc_as0_page(uint64_t *out_gpu_va, vm_offset_t *out_cpu_va);
+ 	void ansuz_gpu_iokit_ready(void);
+ }
+@@ -230,6 +234,9 @@ struct AnsuzBO {
+ 	bool                cpuMapped; /* cached user mapping handed out: needs CPU cache maintenance */
+ 	bool                wcMapped;  /* write-combined user mapping handed out: no maintenance needed */
+ 	IOMemoryDescriptor *umem;      /* write-combined physical view of mem handed to user space, or NULL */
++	ppnum_t            *pages;     /* physical pages of an IOBufferMemoryDescriptor BO (refmod tracking) */
++	uint32_t            npages;
++	bool                tracked;   /* refmod tracking armed: untouched pages hold no CPU cache lines */
+ };
+ 
+ /*
+@@ -293,7 +300,7 @@ ansuz_gpu_wc_enabled(void)
+ {
+ 	static int sWC = -1;
+ 	if (sWC < 0) {
+-		uint32_t v = 1;
++		uint32_t v = 0;   /* WC CPU mappings of BO pages hung iOS (d1beb1f, 00ef498): off unless asked */
+ 		PE_parse_boot_argn("ansuz_gpu_wc", &v, sizeof(v));
+ 		sWC = v ? 1 : 0;
+ 		IOLog("ANSUZ GPU: BO user mappings %s (ansuz_gpu_wc=%u)\n", sWC ? "write-combined" : "cached", v);
+@@ -301,6 +308,127 @@ ansuz_gpu_wc_enabled(void)
+ 	return sWC;
+ }
+ 
++/*
++ * Cache maintenance only for pages the CPU touched (boot-arg ansuz_gpu_refmod, default 1).
++ * Before a submit, every page of a client-mapped BO whose referenced/modified bit is set gets its
++ * tracking reset first (pmap_clear_refmod_options with FF_WIRED: all mappings, the kernel's wired
++ * one included, lose AF and write permission, TLBs flushed) and is then cleaned+invalidated through
++ * the physical aperture (never tracked, so no fault). A page without the bits has not been accessed
++ * through any tracked mapping since its last reset, so the CPU cannot hold lines of it (an access
++ * would have faulted and set the bit). After the job, only pages referenced meanwhile are
++ * invalidated. The kernel no longer touches these BOs through their kernel VA; if it does, the
++ * access faults and arm_fast_fault repairs it. Imported IOSurfaces keep full maintenance (the
++ * display path reads them through the kernel VA, possibly where faults are not allowed).
++ */
++static constexpr unsigned int kRefmodModified   = 0x01;     /* VM_MEM_MODIFIED */
++static constexpr unsigned int kRefmodReferenced = 0x02;     /* VM_MEM_REFERENCED */
++static constexpr unsigned int kPmapOptFFWired   = 0x10000;  /* PMAP_OPTIONS_FF_WIRED */
++
++static int
++ansuz_gpu_refmod_enabled(void)
++{
++	static int sRM = -1;
++	if (sRM < 0) {
++		uint32_t v = 1;
++		PE_parse_boot_argn("ansuz_gpu_refmod", &v, sizeof(v));
++		sRM = v ? 1 : 0;
++		IOLog("ANSUZ GPU: BO cache maintenance %s (ansuz_gpu_refmod=%u)\n", sRM ? "for touched pages only" : "for whole BOs", v);
++	}
++	return sRM;
++}
++
++static inline void
++pa_cache_op(uint64_t pa, size_t len, bool inval)
++{
++	vm_offset_t p = (vm_offset_t)phystokv(pa);
++	vm_offset_t end = p + len;
++	if (inval) {
++		for (; p < end; p += 64u) {
++			__asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
++		}
++	} else {
++		for (; p < end; p += 64u) {
++			__asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
++		}
++	}
++}
++
++/* pre-submit: reset tracking of touched pages, then clean+invalidate them; returns bytes maintained */
++static uint64_t
++bo_pre_refmod(AnsuzBO *bo)
++{
++	uint64_t bytes = 0;
++	for (uint32_t i = 0; i < bo->npages; i++) {
++		ppnum_t pn = bo->pages[i];
++		if (bo->tracked && (pmap_get_refmod(pn) & (kRefmodReferenced | kRefmodModified)) == 0u) {
++			continue;
++		}
++		pmap_clear_refmod_options(pn, kRefmodReferenced | kRefmodModified, kPmapOptFFWired, NULL);
++		pa_cache_op(ptoa_64(pn), page_size, true);
++		bytes += page_size;
++	}
++	bo->tracked = true;
++	return bytes;
++}
++
++/* post-submit: invalidate the pages the CPU referenced while the GPU ran */
++static uint64_t
++bo_post_refmod(AnsuzBO *bo)
++{
++	uint64_t bytes = 0;
++	for (uint32_t i = 0; i < bo->npages; i++) {
++		ppnum_t pn = bo->pages[i];
++		if ((pmap_get_refmod(pn) & kRefmodReferenced) != 0u) {
++			pa_cache_op(ptoa_64(pn), page_size, true);
++			bytes += page_size;
++		}
++	}
++	return bytes;
++}
++
++/*
++ * Before the BO memory is freed: touch every page once through the kernel VA, from this thread
++ * (faults allowed), so the kernel's wired mapping has its AF back before the VM code unmaps it.
++ */
++static void
++bo_untrack(AnsuzBO *bo)
++{
++	IOBufferMemoryDescriptor *bmd = OSDynamicCast(IOBufferMemoryDescriptor, bo->mem);
++	if (bo->tracked && bmd != NULL) {
++		volatile const uint8_t *kva = (volatile const uint8_t *)bmd->getBytesNoCopy();
++		for (uint32_t i = 0; i < bo->npages; i++) {
++			(void)kva[(size_t)i * page_size];
++		}
++	}
++	bo->tracked = false;
++	if (bo->pages != NULL) {
++		IODeleteData(bo->pages, ppnum_t, bo->npages);
++		bo->pages = NULL;
++	}
++}
++
++/* physical page list of a page-aligned IOBufferMemoryDescriptor */
++static ppnum_t *
++bo_page_list(IOBufferMemoryDescriptor *md, uint64_t size, uint32_t *outN)
++{
++	uint32_t n = (uint32_t)(size / page_size);
++	ppnum_t *pg = IONewData(ppnum_t, n);
++	if (pg == NULL) {
++		return NULL;
++	}
++	for (uint32_t i = 0; i < n; i++) {
++		IOByteCount len = 0;
++		addr64_t pa = md->getPhysicalSegment((IOByteCount)i * page_size, &len, kIOMemoryMapperNone);
++		if (pa == 0) {
++			IODeleteData(pg, ppnum_t, n);
++			return NULL;
++		}
++		pg[i] = (ppnum_t)atop_64(pa);
++	}
++	*outN = n;
++	return pg;
++}
++
+ /* BO table counters, reported with SUBMITSTAT */
+ static uint32_t sBoCreates, sBoImports, sBoCloses, sBoCreateFails, sBoWcViewFails;
+ 
+@@ -712,12 +840,14 @@ AnsuzGPUUserClient::clientClose(void)
+ 			}
+ 			for (uint32_t i = 0; i < kMaxBOs; i++) {
+ 				if (fState->bos[i].used) {
++					bo_untrack(&fState->bos[i]);
+ 					if (fState->bos[i].mem != NULL) {
+ 						fState->bos[i].mem->release();
+ 					}
+ 					if (fState->bos[i].umem != NULL) {
+ 						fState->bos[i].umem->release();
+ 					}
++
+ 					if (fState->bos[i].surface != NULL) {
+ 						fState->bos[i].surface->release();
+ 					}
+@@ -773,6 +903,7 @@ AnsuzGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
+ 		} else {
+ 			bo->mem->retain();
+ 			bo->cpuMapped = true;
++			bo->tracked = false;   /* a new mapping may come pre-faulted: full maintenance + re-arm next submit */
+ 			*memory = bo->mem;
+ 		}
+ 		*options = 0;
+@@ -1344,6 +1475,9 @@ AnsuzGPUUserClient::selBoCreate(struct panthor_bo_create *a)
+ 	fState->bos[slot].cpuMapped = false;
+ 	fState->bos[slot].wcMapped = false;
+ 	fState->bos[slot].umem = NULL;
++	fState->bos[slot].tracked = false;
++	fState->bos[slot].npages = 0;
++	fState->bos[slot].pages = ansuz_gpu_refmod_enabled() ? bo_page_list(md, aligned, &fState->bos[slot].npages) : NULL;
+ 	if (ansuz_gpu_wc_enabled() && (a->flags & (kPanthorBoWbMmap | kPanthorBoNoMmap)) == 0u) {
+ 		fState->bos[slot].umem = ansuz_wc_view(md, aligned);
+ 		if (fState->bos[slot].umem == NULL) {
+@@ -1373,12 +1507,14 @@ AnsuzGPUUserClient::selGemClose(struct panthor_gem_close *a)
+ 	}
+ 	AnsuzBO *bo = &fState->bos[a->handle - 1u];
+ 	sBoCloses++;
++	bo_untrack(bo);
+ 	if (bo->mem != NULL) {
+ 		bo->mem->release();
+ 	}
+ 	if (bo->umem != NULL) {
+ 		bo->umem->release();
+ 	}
++
+ 	if (bo->surface != NULL) {
+ 		bo->surface->release();
+ 	}
+@@ -1401,6 +1537,15 @@ AnsuzGPUUserClient::selBoSync(struct panthor_bo_sync *a)
+ 			if (bmd != NULL) {
+ 				size_t len = (op.size > 0u && op.offset + op.size <= bo->size) ?
+ 				    (size_t)op.size : (size_t)bo->size;
++				uint64_t off0 = (len == (size_t)bo->size) ? 0u : op.offset;
++				if (bo->pages != NULL) {
++					/* through the physical aperture: the kernel VA may have its AF cleared by tracking */
++					for (uint64_t o = off0 & ~(uint64_t)(page_size - 1u); o < off0 + len; o += page_size) {
++						pa_cache_op(ptoa_64(bo->pages[o / page_size]), page_size, op.type != 0u);
++					}
++					__asm__ volatile("dsb sy" ::: "memory");
++					continue;
++				}
+ 				vm_offset_t va = (vm_offset_t)bmd->getBytesNoCopy() + (vm_offset_t)op.offset;
+ 				if (op.type == 0u) {
+ 					m_dcache_clean(va, len);
+@@ -1825,6 +1970,10 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 						preBytes += fState->bos[b].size;
+ 					}
+ 				} else if (fState->bos[b].mem != NULL && fState->bos[b].cpuMapped) {
++					if (fState->bos[b].pages != NULL) {
++						preBytes += bo_pre_refmod(&fState->bos[b]);
++						continue;
++					}
+ 					IOBufferMemoryDescriptor *bmd = OSDynamicCast(IOBufferMemoryDescriptor, fState->bos[b].mem);
+ 					if (bmd != NULL) {
+ 						m_dcache_clean((vm_offset_t)bmd->getBytesNoCopy(), (size_t)fState->bos[b].size);
+@@ -1832,6 +1981,7 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 					}
+ 				}
+ 			}
++			__asm__ volatile("dsb sy" ::: "memory");
+ 			uint64_t tPre = mach_absolute_time() - tPre0;
+ 			qu->insert += sizeof(instrs);
+ 			qu->syncSeq += 1ull;
+@@ -1920,6 +2070,10 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 							}
+ 						}
+ 					} else if (fState->bos[b].mem != NULL && fState->bos[b].cpuMapped) {
++						if (fState->bos[b].pages != NULL && fState->bos[b].tracked) {
++							postBytes += bo_post_refmod(&fState->bos[b]);
++							continue;
++						}
+ 						IOBufferMemoryDescriptor *bmd = OSDynamicCast(IOBufferMemoryDescriptor, fState->bos[b].mem);
+ 						if (bmd != NULL) {
+ 							m_dcache_flush((vm_offset_t)bmd->getBytesNoCopy(), (size_t)fState->bos[b].size);
+@@ -1927,6 +2081,7 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 						}
+ 					}
+ 				}
++				__asm__ volatile("dsb sy" ::: "memory");
+ 				if (sSubmitStat.n + 1u >= kSubmitStatEvery) {
+ 					uint32_t live = 0, nCached = 0, nWC = 0, nSurf = 0;
+ 					uint64_t bCached = 0, bWC = 0, bSurf = 0, bOther = 0;
