@@ -1,0 +1,212 @@
+From: ios-ansuz
+Subject: [PATCH] Mali-G615: cheaper GROUP_SUBMIT (targeted CPU cache maintenance, spin-wait) + SUBMITSTAT timing
+
+- Track per-BO "cpuMapped" (set when clientMemoryForType hands out a user mapping).
+  Pre-submit clean and post-submit invalidate now skip BOs that user space never
+  mapped: they were zeroed + cleaned at creation and are only touched by the GPU.
+- No blanket clean+invalidate of every imported IOSurface after every submit. The
+  CPU reader invalidates what it reads instead: AppleCLCD::present (SweetFramebuffer)
+  does dc civac on each source row before copying it to the panel framebuffer.
+- Completion wait spins for up to 2 ms in 2 us steps before falling back to 1 ms
+  IOSleep polling (same ~1 s timeout), removing the >=1 ms floor per submit.
+- Every 500 submits log "ANSUZ GPU: SUBMITSTAT" with average pre-clean / wait /
+  post-invalidate times (us), max wait, average KiB maintained and spin hits.
+
+diff --git a/iokit/Kernel/arm/AnsuzGPU.cpp b/iokit/Kernel/arm/AnsuzGPU.cpp
+index 4f90d43..c6f9b20 100644
+--- a/iokit/Kernel/arm/AnsuzGPU.cpp
++++ b/iokit/Kernel/arm/AnsuzGPU.cpp
+@@ -154,6 +154,50 @@ m_dcache_flush(vm_offset_t addr, size_t len)
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ 
++/* ---- GROUP_SUBMIT timing stats (logged every kSubmitStatEvery submits) ---- */
++
++static constexpr uint32_t kSubmitStatEvery = 500;
++static struct {
++	uint32_t n;
++	uint64_t pre, wait, post, maxWait;  /* mach absolute time */
++	uint64_t preBytes, postBytes;
++	uint32_t spinHits;                  /* completions seen during the spin phase */
++} sSubmitStat;
++
++static uint64_t
++abs_to_us(uint64_t t)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(t, &ns);
++	return ns / 1000ull;
++}
++
++static void
++submit_stat_account(uint64_t pre, uint64_t wait, uint64_t post, uint64_t preBytes, uint64_t postBytes, bool spinHit)
++{
++	sSubmitStat.n++;
++	sSubmitStat.pre += pre;
++	sSubmitStat.wait += wait;
++	sSubmitStat.post += post;
++	sSubmitStat.preBytes += preBytes;
++	sSubmitStat.postBytes += postBytes;
++	if (wait > sSubmitStat.maxWait) {
++		sSubmitStat.maxWait = wait;
++	}
++	if (spinHit) {
++		sSubmitStat.spinHits++;
++	}
++	if (sSubmitStat.n >= kSubmitStatEvery) {
++		uint32_t n = sSubmitStat.n;
++		IOLog("ANSUZ GPU: SUBMITSTAT n=%u avg_us pre=%llu wait=%llu post=%llu max_wait_us=%llu "
++		    "avg_kb pre=%llu post=%llu spin=%u/%u\n", n,
++		    abs_to_us(sSubmitStat.pre) / n, abs_to_us(sSubmitStat.wait) / n, abs_to_us(sSubmitStat.post) / n,
++		    abs_to_us(sSubmitStat.maxWait), (sSubmitStat.preBytes / n) >> 10, (sSubmitStat.postBytes / n) >> 10,
++		    sSubmitStat.spinHits, n);
++		bzero(&sSubmitStat, sizeof(sSubmitStat));
++	}
++}
++
+ /* ---- IOAcceleratorES base class (matched by iOS Metal) ---- */
+ 
+ class IOAcceleratorES : public IOService {
+@@ -183,6 +227,7 @@ struct AnsuzBO {
+ 	SweetSurface       *surface;   /* non-NULL if imported IOSurface */
+ 	uint64_t            size;
+ 	uint32_t            flags;
++	bool                cpuMapped; /* user mapping handed out: CPU may read/write it */
+ };
+ 
+ struct AnsuzVM {
+@@ -645,6 +690,7 @@ AnsuzGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
+ 			return kIOReturnNotFound;
+ 		}
+ 		bo->mem->retain();
++		bo->cpuMapped = true;
+ 		*options = 0;
+ 		*memory = bo->mem;
+ 		return kIOReturnSuccess;
+@@ -1662,7 +1708,12 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 			memcpy(ringBase + off, instrs, sizeof(instrs));
+ 			m_dcache_clean((vm_offset_t)(ringBase + off), sizeof(instrs));
+ 
+-			/* Clean all client BOs (including imported IOSurfaces) to DRAM */
++			/*
++			 * Clean CPU-written data to DRAM: imported IOSurfaces and BOs the client has mapped.
++			 * BOs never mapped to user space were zeroed + cleaned at creation and are only
++			 * touched by the GPU, so they need no CPU cache maintenance.
++			 */
++			uint64_t tPre0 = mach_absolute_time(), preBytes = 0;
+ 			for (uint32_t b = 0; b < kMaxBOs; b++) {
+ 				if (!fState->bos[b].used) {
+ 					continue;
+@@ -1671,14 +1722,17 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 					uintptr_t kva = fState->bos[b].surface->kernelAddress();
+ 					if (kva != 0) {
+ 						m_dcache_clean((vm_offset_t)kva, (size_t)fState->bos[b].size);
++						preBytes += fState->bos[b].size;
+ 					}
+-				} else if (fState->bos[b].mem != NULL) {
++				} else if (fState->bos[b].mem != NULL && fState->bos[b].cpuMapped) {
+ 					IOBufferMemoryDescriptor *bmd = OSDynamicCast(IOBufferMemoryDescriptor, fState->bos[b].mem);
+ 					if (bmd != NULL) {
+ 						m_dcache_clean((vm_offset_t)bmd->getBytesNoCopy(), (size_t)fState->bos[b].size);
++						preBytes += fState->bos[b].size;
+ 					}
+ 				}
+ 			}
++			uint64_t tPre = mach_absolute_time() - tPre0;
+ 			qu->insert += sizeof(instrs);
+ 			qu->syncSeq += 1ull;
+ 			volatile uint64_t *rbIn = (volatile uint64_t *)qu->rbInCpuVa;
+@@ -1695,10 +1749,24 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 				IOLog("ANSUZ GPU: GROUP_SUBMIT #%u csg=%d(#%u) q=%u stream=0x%llx sz=%u\n",
+ 				    sSubmitLogs, g->csgSlot, sCsgLogs[cidx], qs.queue_index, qs.stream_addr, qs.stream_size);
+ 			}
+-			/* Wait for GPU SYNC_ADD64 completion (up to 1000 ms) */
++			/*
++			 * Wait for GPU SYNC_ADD64 completion: spin for up to 2 ms in 2 us steps (most jobs
++			 * finish well within that), then poll every 1 ms, up to ~1000 ms in total.
++			 */
+ 			volatile uint64_t *syncPtr = (volatile uint64_t *)qu->syncMD->getBytesNoCopy();
+-			bool ok = false;
+-			for (int w = 0; w < 1000; w++) {
++			bool ok = false, spinHit = false;
++			uint64_t tWait0 = mach_absolute_time(), spinEnd;
++			nanoseconds_to_absolutetime(2ull * NSEC_PER_MSEC, &spinEnd);
++			spinEnd += tWait0;
++			while (mach_absolute_time() < spinEnd) {
++				m_dcache_flush((vm_offset_t)syncPtr, 64u);
++				if (*syncPtr >= qu->syncSeq) {
++					ok = spinHit = true;
++					break;
++				}
++				IODelay(2);
++			}
++			for (int w = 0; !ok && w < 1000; w++) {
+ 				m_dcache_flush((vm_offset_t)syncPtr, 64u);
+ 				if (*syncPtr >= qu->syncSeq) {
+ 					ok = true;
+@@ -1706,7 +1774,9 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 				}
+ 				IOSleep(1);
+ 			}
++			uint64_t tWait = mach_absolute_time() - tWait0;
+ 			if (ok) {
++				uint64_t tPost0 = mach_absolute_time(), postBytes = 0;
+ 				/* Unconditionally clean+invalidate Mali-G615 L2 for this AS into DRAM */
+ 				AnsuzVM *vm = (g->vmId > 0u && g->vmId <= kMaxVMs) ? &fState->vms[g->vmId - 1u] : NULL;
+ 				if (vm != NULL && vm->asSlot >= 0) {
+@@ -1721,12 +1791,17 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 						continue;
+ 					}
+ 					if (fState->bos[b].surface != NULL) {
++						/*
++						 * No blanket invalidate of IOSurfaces after every submit (it cost ~2x the
++						 * surface size in cache ops per submit): the CPU reader invalidates what it
++						 * reads (SweetFramebuffer::present invalidates the rows it copies).
++						 */
+ 						uintptr_t kva = fState->bos[b].surface->kernelAddress();
+ 						if (kva != 0) {
+-							m_dcache_flush((vm_offset_t)kva, (size_t)fState->bos[b].size);
+ 							{
+ 								static uint32_t sPixLogs = 0;
+ 								if (sPixLogs < 40u) {
++									m_dcache_flush((vm_offset_t)kva, (size_t)fState->bos[b].size);
+ 									const uint32_t *pw = (const uint32_t *)kva;
+ 									uint32_t nw = (uint32_t)(fState->bos[b].size / 4u), nz = 0, first = 0, ns = 0;
+ 									for (uint32_t pi = 0; pi < nw; pi += 509u) {
+@@ -1744,13 +1819,15 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 								}
+ 							}
+ 						}
+-					} else if (fState->bos[b].mem != NULL) {
++					} else if (fState->bos[b].mem != NULL && fState->bos[b].cpuMapped) {
+ 						IOBufferMemoryDescriptor *bmd = OSDynamicCast(IOBufferMemoryDescriptor, fState->bos[b].mem);
+ 						if (bmd != NULL) {
+ 							m_dcache_flush((vm_offset_t)bmd->getBytesNoCopy(), (size_t)fState->bos[b].size);
++							postBytes += fState->bos[b].size;
+ 						}
+ 					}
+ 				}
++				submit_stat_account(tPre, tWait, mach_absolute_time() - tPost0, preBytes, postBytes, spinHit);
+ 			} else {
+ 				g->state |= 1u; /* TIMEDOUT */
+ 				static uint32_t sToLogs = 0;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 1f1d99c..29b870a 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -434,6 +434,15 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 		if (src != 0 && bpe == 4) {
+ 			for (int32_t y = 0; y < h; y++) {
++				/*
++				 * The GPU (Mali, non-coherent) may have written this surface: drop stale CPU cache
++				 * lines of the row before reading it (civac also writes back CPU-dirty lines).
++				 */
++				vm_offset_t row = (vm_offset_t)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4);
++				for (vm_offset_t l = row & ~(vm_offset_t)63u; l < row + (vm_offset_t)w * 4; l += 64u) {
++					__asm__ volatile("dc civac, %0" :: "r"(l) : "memory");
++				}
++				__asm__ volatile("dsb sy" ::: "memory");
+ 				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+ 				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+ 				    (size_t)w * 4);
