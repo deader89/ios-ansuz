@@ -1,0 +1,714 @@
+From: ios-ansuz
+Subject: [PATCH] Mali-G615: asynchronous GROUP_SUBMIT with real syncobj waits
+
+Every GROUP_SUBMIT used to spin until its job finished (0.4-1.2 ms per job,
+~10 jobs a frame) inside the command gate, and SYNCOBJ_WAIT returned at
+once. The CPU could not prepare the next job while the GPU ran the last.
+
+- ansuz_gpu_async (default 1; needs ansuz_gpu_post=0): a submit returns
+  once the job is in the ring. Output syncobjs become pending on (queue,
+  sync sequence) and resolve lazily from the queue's SYNC_ADD64 counter.
+  Zero-length submits pend on the queue's last job.
+- Input syncobjs pending on another queue are waited for before the job is
+  queued (same-queue order is kept by the ring); at most ringSize/128 - 2
+  jobs are in flight per queue.
+- SYNCOBJ_WAIT blocks for real, outside the command gate (both the method
+  and the trap entry), honouring WAIT_ALL and the absolute CLOCK_MONOTONIC
+  deadline (calendar minus boot time), at most 2 s per call, spinning 2 ms
+  then sleeping 1 ms. A syncobj without a fence counts as signaled, as
+  before. Reset/signal/transfer/destroy handle the pending state.
+- Nothing a queued job may use is freed or unmapped early: GEM_CLOSE,
+  VM_BIND unmap, VM/heap/group destroy and client close first wait until the
+  client's queues are idle (a stuck queue marks its group timed out).
+- Display and IOSurfaces: the doorbell is rung under the GPU/display lock,
+  the panel copy takes that lock and waits (up to 30 ms) until no job is in
+  flight (a registry of queues with async work answers "busy?"), and the
+  IOSurface CPU lock trap waits (up to 20 ms) for in-flight jobs.
+- ASYNCSTAT (with SUBMITSTAT): syncobj waits and their average, timeouts,
+  ring/dependency/idle waits, most jobs in flight.
+
+diff --git a/iokit/Kernel/arm/AnsuzGPU.cpp b/iokit/Kernel/arm/AnsuzGPU.cpp
+index 531e298..97f8836 100644
+--- a/iokit/Kernel/arm/AnsuzGPU.cpp
++++ b/iokit/Kernel/arm/AnsuzGPU.cpp
+@@ -177,6 +177,12 @@ abs_to_us(uint64_t t)
+ 	return ns / 1000ull;
+ }
+ 
++/* Async submit counters, logged and reset with SUBMITSTAT. */
++static struct {
++	uint32_t waits, waitTimeouts, ringWaits, depWaits, idleWaits;
++	uint64_t waitAbs, maxInflight;
++} sAsyncStat;
++
+ static void
+ submit_stat_account(uint64_t pre, uint64_t wait, uint64_t post, uint64_t preBytes, uint64_t postBytes, bool spinHit)
+ {
+@@ -206,6 +212,11 @@ submit_stat_account(uint64_t pre, uint64_t wait, uint64_t post, uint64_t preByte
+ 		    abs_to_us(sSubmitStat.pre) / n, abs_to_us(sSubmitStat.wait) / n, abs_to_us(sSubmitStat.post) / n,
+ 		    abs_to_us(sSubmitStat.maxWait), (sSubmitStat.preBytes / n) >> 10, (sSubmitStat.postBytes / n) >> 10,
+ 		    sSubmitStat.spinHits, n);
++		IOLog("ANSUZ GPU: ASYNCSTAT syncobj waits %u avg %llu us timeouts %u, ring waits %u, dep waits %u, idle waits %u, max in flight %llu\n",
++		    sAsyncStat.waits, sAsyncStat.waits ? abs_to_us(sAsyncStat.waitAbs) / sAsyncStat.waits : 0ull,
++		    sAsyncStat.waitTimeouts, sAsyncStat.ringWaits, sAsyncStat.depWaits, sAsyncStat.idleWaits,
++		    sAsyncStat.maxInflight);
++		bzero(&sAsyncStat, sizeof(sAsyncStat));
+ 		bzero(&sSubmitStat, sizeof(sSubmitStat));
+ 	}
+ }
+@@ -353,6 +364,19 @@ ansuz_gpu_post_enabled(void)
+ 	return sPost;
+ }
+ 
++static int
++ansuz_gpu_async_enabled(void)
++{
++	static int sAsync = -1;
++	if (sAsync < 0) {
++		uint32_t v = 1;
++		PE_parse_boot_argn("ansuz_gpu_async", &v, sizeof(v));
++		sAsync = (v != 0 && !ansuz_gpu_post_enabled()) ? 1 : 0;
++		IOLog("ANSUZ GPU: GROUP_SUBMIT %s (ansuz_gpu_async=%u)\n", sAsync ? "asynchronous" : "waits for the job", v);
++	}
++	return sAsync;
++}
++
+ static int
+ ansuz_gpu_refmod_enabled(void)
+ {
+@@ -486,6 +510,7 @@ struct AnsuzQueue {
+ 	uint64_t                  syncGpuVa;
+ 	uint64_t                  insert;
+ 	uint64_t                  syncSeq;
++	bool                      registered;   /* in the async busy registry */
+ };
+ 
+ struct AnsuzGroup {
+@@ -506,11 +531,136 @@ struct AnsuzHeap {
+ };
+ 
+ struct AnsuzSyncobj {
+-	bool     used;
+-	bool     signaled;
+-	uint64_t value;
++	bool        used;
++	bool        signaled;
++	uint64_t    value;
++	/* async: signals when the queue's sync counter reaches pseq (value becomes pvalue) */
++	bool        pending;
++	AnsuzQueue *pq;
++	uint64_t    pseq;
++	uint64_t    pvalue;
+ };
+ 
++/*
++ * Asynchronous GROUP_SUBMIT (ansuz_gpu_async, default on): a submit returns once the job is
++ * queued; its output syncobjs become "pending" on (queue, sync sequence) and are resolved lazily
++ * from the queue's SYNC_ADD64 counter. SYNCOBJ_WAIT blocks outside the command gate. Nothing
++ * that a queued job may still use is freed or unmapped before the client's queues are idle.
++ */
++static uint64_t
++queue_done(AnsuzQueue *qu)
++{
++	volatile uint64_t *syncPtr = (volatile uint64_t *)qu->syncMD->getBytesNoCopy();
++	m_dcache_flush((vm_offset_t)syncPtr, 64u);
++	return *syncPtr;
++}
++
++static bool
++sync_resolve(AnsuzSyncobj *so)
++{
++	if (so->pending && so->pq != NULL && so->pq->syncMD != NULL && queue_done(so->pq) >= so->pseq) {
++		so->pending = false;
++		so->signaled = true;
++		so->value = so->pvalue;
++	}
++	return !so->pending;
++}
++
++static void
++sync_set_pending(AnsuzSyncobj *so, AnsuzQueue *qu, uint64_t seq, uint64_t value)
++{
++	so->pending = true;
++	so->pq = qu;
++	so->pseq = seq;
++	so->pvalue = value;
++	so->signaled = false;
++	(void)sync_resolve(so);
++}
++
++/* Wait (spin 2 ms, then 1 ms sleeps) until the queue's counter reaches seq; false on timeout. */
++static bool
++queue_wait_seq(AnsuzQueue *qu, uint64_t seq, uint32_t timeoutMs)
++{
++	uint64_t t0 = mach_absolute_time(), spinEnd;
++	nanoseconds_to_absolutetime(2ull * NSEC_PER_MSEC, &spinEnd);
++	spinEnd += t0;
++	while (mach_absolute_time() < spinEnd) {
++		if (queue_done(qu) >= seq) {
++			return true;
++		}
++		IODelay(5);
++	}
++	for (uint32_t w = 0; w < timeoutMs; w++) {
++		if (queue_done(qu) >= seq) {
++			return true;
++		}
++		IOSleep(1);
++	}
++	return queue_done(qu) >= seq;
++}
++
++/* Every queue with async work, for the display's "is the GPU busy" check. */
++static IOLock     *sQRegLock;
++static AnsuzQueue *sQReg[64];
++
++static bool
++ansuz_gpu_busy(void)
++{
++	bool busy = false;
++	if (sQRegLock == NULL) {
++		return false;
++	}
++	IOLockLock(sQRegLock);
++	for (uint32_t i = 0; i < 64u && !busy; i++) {
++		AnsuzQueue *qu = sQReg[i];
++		if (qu != NULL && qu->syncMD != NULL && queue_done(qu) < qu->syncSeq) {
++			busy = true;
++		}
++	}
++	IOLockUnlock(sQRegLock);
++	return busy;
++}
++
++static void
++queue_register(AnsuzQueue *qu)
++{
++	if (qu->registered) {
++		return;
++	}
++	if (sQRegLock == NULL) {
++		IOLock *l = IOLockAlloc();
++		if (!OSCompareAndSwapPtr(NULL, l, &sQRegLock)) {
++			IOLockFree(l);
++		}
++		sweet_gpu_set_busy_fn(&ansuz_gpu_busy);
++	}
++	IOLockLock(sQRegLock);
++	for (uint32_t i = 0; i < 64u; i++) {
++		if (sQReg[i] == NULL) {
++			sQReg[i] = qu;
++			qu->registered = true;
++			break;
++		}
++	}
++	IOLockUnlock(sQRegLock);
++}
++
++static void
++queue_unregister(AnsuzQueue *qu)
++{
++	if (!qu->registered || sQRegLock == NULL) {
++		return;
++	}
++	IOLockLock(sQRegLock);
++	for (uint32_t i = 0; i < 64u; i++) {
++		if (sQReg[i] == qu) {
++			sQReg[i] = NULL;
++		}
++	}
++	qu->registered = false;
++	IOLockUnlock(sQRegLock);
++}
++
+ /* ---- Accelerator Service ---- */
+ 
+ class MappleGPUAccelerator : public IOAcceleratorES {
+@@ -587,6 +737,9 @@ public:
+ 	void vmFlushPTCache(AnsuzVM *vm);
+ 	void vmDestroyLocked(uint32_t vmId);
+ 	void groupDestroyLocked(uint32_t gid);
++	void waitClientIdle(const char *why);
++	IOReturn syncobjWaitCheck(struct panthor_syncobj_wait *a, bool *done);
++	IOReturn syncobjWaitBlocking(struct panthor_syncobj_wait *a);
+ 
+ 	/* Panthor selectors */
+ 	IOReturn selGetVersion(struct ansuz_gpu_version *a);
+@@ -844,6 +997,7 @@ AnsuzGPUUserClient::clientClose(void)
+ {
+ 	if (fAccel != NULL && fAccel->fGate != NULL && fState != NULL) {
+ 		fAccel->fGate->runActionBlock(^IOReturn {
++			waitClientIdle("client close");
+ 			for (uint32_t i = 0; i < kMaxGroups; i++) {
+ 				if (fState->groups[i].used) {
+ 					groupDestroyLocked(i + 1u);
+@@ -991,9 +1145,14 @@ AnsuzGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		return kIOReturnBadArgument;
+ 	}
+ 	memcpy(tmp, args->structureInput, want);
+-	IOReturn ret = fAccel->fGate->runActionBlock(^IOReturn {
+-		return dispatchLocked(selector, tmpPtr, want);
+-	});
++	IOReturn ret;
++	if (selector == PANTHOR_SEL_SYNCOBJ_WAIT && ansuz_gpu_async_enabled()) {
++		ret = syncobjWaitBlocking((struct panthor_syncobj_wait *)tmpPtr);
++	} else {
++		ret = fAccel->fGate->runActionBlock(^IOReturn {
++			return dispatchLocked(selector, tmpPtr, want);
++		});
++	}
+ 	if (ret == kIOReturnSuccess) {
+ 		memcpy(args->structureOutput, tmp, want);
+ 		args->structureOutputSize = (uint32_t)want;
+@@ -1025,9 +1184,14 @@ AnsuzGPUUserClient::trapCall(void *p1, void *p2, void *, void *, void *, void *)
+ 	if (copyin(uptr, tmp, want) != 0) {
+ 		return kIOReturnVMError;
+ 	}
+-	IOReturn ret = fAccel->fGate->runActionBlock(^IOReturn {
+-		return dispatchLocked(selector, tmpPtr, want);
+-	});
++	IOReturn ret;
++	if (selector == PANTHOR_SEL_SYNCOBJ_WAIT && ansuz_gpu_async_enabled()) {
++		ret = syncobjWaitBlocking((struct panthor_syncobj_wait *)tmpPtr);
++	} else {
++		ret = fAccel->fGate->runActionBlock(^IOReturn {
++			return dispatchLocked(selector, tmpPtr, want);
++		});
++	}
+ 	if (ret == kIOReturnSuccess && copyout(tmp, uptr, want) != 0) {
+ 		return kIOReturnVMError;
+ 	}
+@@ -1406,6 +1570,7 @@ AnsuzGPUUserClient::selVmCreate(struct panthor_vm_create *a)
+ IOReturn
+ AnsuzGPUUserClient::selVmDestroy(struct panthor_vm_destroy *a)
+ {
++	waitClientIdle("selVmDestroy");
+ 	vmDestroyLocked(a->id);
+ 	return kIOReturnSuccess;
+ }
+@@ -1450,6 +1615,7 @@ AnsuzGPUUserClient::selVmBind(struct panthor_vm_bind *a)
+ 			}
+ 			dirty = true;
+ 		} else if (type == PANTHOR_VM_BIND_OP_TYPE_UNMAP) {
++			waitClientIdle("unmap");
+ 			vmUnmapRange(vm, op.va, op.size);
+ 			dirty = true;
+ 		}
+@@ -1531,6 +1697,7 @@ AnsuzGPUUserClient::selBoMmapOffset(struct panthor_bo_mmap_offset *a)
+ IOReturn
+ AnsuzGPUUserClient::selGemClose(struct panthor_gem_close *a)
+ {
++	waitClientIdle("selGemClose");
+ 	if (a->handle == 0u || a->handle > kMaxBOs || !fState->bos[a->handle - 1u].used) {
+ 		return kIOReturnBadArgument;
+ 	}
+@@ -1736,6 +1903,7 @@ AnsuzGPUUserClient::selTilerHeapCreate(struct panthor_tiler_heap_create *a)
+ IOReturn
+ AnsuzGPUUserClient::selTilerHeapDestroy(struct panthor_tiler_heap_destroy *a)
+ {
++	waitClientIdle("selTilerHeapDestroy");
+ 	if (a->handle == 0u || a->handle > kMaxHeaps || !fState->heaps[a->handle - 1u].used) {
+ 		return kIOReturnBadArgument;
+ 	}
+@@ -1871,13 +2039,51 @@ AnsuzGPUUserClient::selGroupCreate(struct panthor_group_create *a)
+ 	return kIOReturnSuccess;
+ }
+ 
++/* In the gate: wait until every queue of this client has finished its queued jobs. */
++void
++AnsuzGPUUserClient::waitClientIdle(const char *why)
++{
++	if (!ansuz_gpu_async_enabled()) {
++		return;
++	}
++	for (uint32_t i = 0; i < kMaxGroups; i++) {
++		AnsuzGroup *g = &fState->groups[i];
++		if (!g->used || (g->state & 1u) != 0u) {
++			continue;
++		}
++		for (uint32_t q = 0; q < g->queueCount; q++) {
++			AnsuzQueue *qu = &g->queues[q];
++			if (qu->active && qu->syncMD != NULL && queue_done(qu) < qu->syncSeq) {
++				sAsyncStat.idleWaits++;
++				if (!queue_wait_seq(qu, qu->syncSeq, 1000u)) {
++					g->state |= 1u;
++					IOLog("ANSUZ GPU: ASYNC %s: queue stuck at %llu/%llu, group timed out\n", why,
++					    queue_done(qu), qu->syncSeq);
++				}
++			}
++		}
++	}
++}
++
+ void
+ AnsuzGPUUserClient::groupDestroyLocked(uint32_t gid)
+ {
+ 	if (gid == 0u || gid > kMaxGroups || !fState->groups[gid - 1u].used) {
+ 		return;
+ 	}
++	waitClientIdle("group destroy");
+ 	AnsuzGroup *g = &fState->groups[gid - 1u];
++	for (uint32_t q = 0; q < kMaxQueues; q++) {
++		queue_unregister(&g->queues[q]);
++		for (uint32_t i = 0; i < kMaxSyncobjs; i++) {
++			AnsuzSyncobj *so = &fState->syncs[i];
++			if (so->used && so->pending && so->pq == &g->queues[q]) {
++				so->pending = false;
++				so->signaled = true;
++				so->value = so->pvalue;
++			}
++		}
++	}
+ 	struct ansuz_gpu_hw *hw = ansuz_gpu_get_hw();
+ 	uint32_t csgOff = 0x1000u + (uint32_t)g->csgSlot * hw->glb_group_stride;
+ 	volatile uint32_t *csgCtrl = (volatile uint32_t *)(hw->shared_va + csgOff);
+@@ -1950,6 +2156,45 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 			return kIOReturnBadArgument;
+ 		}
+ 		AnsuzQueue *qu = &g->queues[qs.queue_index];
++		bool async = ansuz_gpu_async_enabled() != 0;
++		if (async) {
++			/*
++			 * Input dependencies on other queues: wait here (same-queue order is kept by the ring).
++			 * Then make room in the ring: at most ringSize/128 - 2 jobs in flight.
++			 */
++			for (uint32_t s = 0; s < qs.syncs.count; s++) {
++				struct panthor_sync_op sop;
++				uint32_t ss = qs.syncs.stride ? qs.syncs.stride : (uint32_t)sizeof(sop);
++				if (copyin((user_addr_t)(qs.syncs.array + (uint64_t)s * ss), &sop,
++				    ss < sizeof(sop) ? ss : sizeof(sop)) == 0 &&
++				    (sop.flags & PANTHOR_SYNC_OP_SIGNAL) == 0u &&
++				    sop.handle > 0u && sop.handle <= kMaxSyncobjs && fState->syncs[sop.handle - 1u].used) {
++					AnsuzSyncobj *so = &fState->syncs[sop.handle - 1u];
++					if (!sync_resolve(so) && so->pq != qu) {
++						sAsyncStat.depWaits++;
++						if (!queue_wait_seq(so->pq, so->pseq, 1000u)) {
++							IOLog("ANSUZ GPU: ASYNC dependency timeout (syncobj %u)\n", sop.handle);
++						}
++						(void)sync_resolve(so);
++					}
++				}
++			}
++			uint64_t maxInflight = (uint64_t)(qu->ringSize / 128u) - 2u;
++			uint64_t inflight = qu->syncSeq - queue_done(qu);
++			if (inflight > sAsyncStat.maxInflight) {
++				sAsyncStat.maxInflight = inflight;
++			}
++			if (qs.stream_size > 0u && inflight >= maxInflight) {
++				sAsyncStat.ringWaits++;
++				if (!queue_wait_seq(qu, qu->syncSeq + 1u - maxInflight, 1000u)) {
++					g->state |= 1u; /* TIMEDOUT */
++					IOLog("ANSUZ GPU: ASYNC ring full, queue stuck at %llu/%llu: group timed out\n",
++					    queue_done(qu), qu->syncSeq);
++					return kIOReturnTimeout;
++				}
++			}
++			queue_register(qu);
++		}
+ 		if (qs.stream_size > 0u && qs.stream_addr != 0u) {
+ 			/* Emit standard panthor ringbuf call sequence (16 instructions = 128 bytes) */
+ 			uint64_t instrs[16];
+@@ -2030,9 +2275,17 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 			volatile uint64_t *rbIn = (volatile uint64_t *)qu->rbInCpuVa;
+ 			rbIn[0] = qu->insert;
+ 			m_dcache_clean(qu->rbInCpuVa, GPU_PAGE_SZ);
+-			/* No panel copy while the job runs (it may write a surface being presented). */
+-			sweet_gpu_job_begin();
+-			m_wr32(hw->doorbells, (uint32_t)qu->doorbell * 0x10000u, 1u);
++			if (async) {
++				/* The display copies only while no job runs: ring under its lock (it checks idle). */
++				sweet_gpu_display_lock();
++				sweet_gpu_job_started();
++				m_wr32(hw->doorbells, (uint32_t)qu->doorbell * 0x10000u, 1u);
++				sweet_gpu_display_unlock();
++			} else {
++				/* No panel copy while the job runs (it may write a surface being presented). */
++				sweet_gpu_job_begin();
++				m_wr32(hw->doorbells, (uint32_t)qu->doorbell * 0x10000u, 1u);
++			}
+ 
+ 			static uint32_t sSubmitLogs = 0;
+ 			static uint32_t sCsgLogs[8] = {0};
+@@ -2043,6 +2296,11 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 				IOLog("ANSUZ GPU: GROUP_SUBMIT #%u csg=%d(#%u) q=%u stream=0x%llx sz=%u\n",
+ 				    sSubmitLogs, g->csgSlot, sCsgLogs[cidx], qs.queue_index, qs.stream_addr, qs.stream_size);
+ 			}
++			if (async) {
++				submit_stat_account(tPre, 0, 0, preBytes, 0, true);
++				goto signal_outputs;
++			}
++			{
+ 			/*
+ 			 * Wait for GPU SYNC_ADD64 completion: spin for up to 2 ms in 2 us steps (most jobs
+ 			 * finish well within that), then poll every 1 ms, up to ~1000 ms in total.
+@@ -2200,7 +2458,9 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 					    cack, ccmd, cwait, cblk, cfault, cfinfo, cfatal, cfati, asSlot, fs, fa);
+ 				}
+ 			}
++			}
+ 		}
++signal_outputs:
+ 		/* Signal output syncobjs */
+ 		for (uint32_t s = 0; s < qs.syncs.count; s++) {
+ 			struct panthor_sync_op sop;
+@@ -2209,8 +2469,12 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 			    ss < sizeof(sop) ? ss : sizeof(sop)) == 0 &&
+ 			    (sop.flags & PANTHOR_SYNC_OP_SIGNAL) != 0u &&
+ 			    sop.handle > 0u && sop.handle <= kMaxSyncobjs && fState->syncs[sop.handle - 1u].used) {
+-				fState->syncs[sop.handle - 1u].signaled = true;
+-				fState->syncs[sop.handle - 1u].value = sop.timeline_value;
++				if (async) {
++					sync_set_pending(&fState->syncs[sop.handle - 1u], qu, qu->syncSeq, sop.timeline_value);
++				} else {
++					fState->syncs[sop.handle - 1u].signaled = true;
++					fState->syncs[sop.handle - 1u].value = sop.timeline_value;
++				}
+ 			}
+ 		}
+ 	}
+@@ -2245,10 +2509,99 @@ AnsuzGPUUserClient::selSyncobjDestroy(struct panthor_syncobj_destroy *a)
+ IOReturn
+ AnsuzGPUUserClient::selSyncobjWait(struct panthor_syncobj_wait *a)
+ {
++	bool done = false;
++	IOReturn r = syncobjWaitCheck(a, &done);
++	if (r == kIOReturnSuccess && !done) {
++		r = kIOReturnTimeout;   /* reached only for a zero timeout (poll) */
++	}
++	return r;
++}
++
++/* In the gate: are the syncobjs signaled (all, or any with WAIT_ALL clear)? A syncobj with no
++ * fence counts as signaled, as it did when every submit waited for its job. */
++IOReturn
++AnsuzGPUUserClient::syncobjWaitCheck(struct panthor_syncobj_wait *a, bool *done)
++{
++	bool all = (a->flags & 1u) != 0u;   /* DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL */
++	uint32_t n = a->count_handles < 64u ? a->count_handles : 64u;
++	bool any = false, every = true;
+ 	a->first_signaled = 0;
++	for (uint32_t i = 0; i < n; i++) {
++		uint32_t h = 0;
++		if (copyin((user_addr_t)(a->handles + (uint64_t)i * 4u), &h, 4u) != 0) {
++			return kIOReturnVMError;
++		}
++		bool sig = true;
++		if (h > 0u && h <= kMaxSyncobjs && fState->syncs[h - 1u].used) {
++			sig = sync_resolve(&fState->syncs[h - 1u]);
++		}
++		if (sig && !any) {
++			any = true;
++			a->first_signaled = i;
++		}
++		every = every && sig;
++	}
++	*done = n == 0u || (all ? every : any);
+ 	return kIOReturnSuccess;
+ }
+ 
++/*
++ * Outside the gate: poll until signaled or the deadline (absolute CLOCK_MONOTONIC ns as Darwin
++ * userland sees it: calendar time minus boot time), spinning 2 ms then sleeping 1 ms, at most
++ * 2 s per call. Other GPU calls run meanwhile.
++ */
++IOReturn
++AnsuzGPUUserClient::syncobjWaitBlocking(struct panthor_syncobj_wait *a)
++{
++	clock_sec_t cs, bs;
++	clock_nsec_t cns, bns;
++	clock_get_calendar_nanotime(&cs, &cns);
++	clock_get_boottime_nanotime(&bs, &bns);
++	int64_t now = ((int64_t)cs - (int64_t)bs) * (int64_t)NSEC_PER_SEC + ((int64_t)cns - (int64_t)bns);
++	int64_t left = a->timeout_nsec - now;
++	if (left > 2ll * (int64_t)NSEC_PER_SEC) {
++		left = 2ll * (int64_t)NSEC_PER_SEC;
++	}
++	uint64_t t0 = mach_absolute_time(), limit = 0, spinEnd;
++	if (left > 0) {
++		nanoseconds_to_absolutetime((uint64_t)left, &limit);
++	}
++	nanoseconds_to_absolutetime(2ull * NSEC_PER_MSEC, &spinEnd);
++	bool waited = false;
++	for (;;) {
++		__block bool done = false;
++		IOReturn r = fAccel->fGate->runActionBlock(^IOReturn {
++			bool d = false;
++			IOReturn rr = syncobjWaitCheck(a, &d);
++			done = d;
++			return rr;
++		});
++		if (r != kIOReturnSuccess) {
++			return r;
++		}
++		uint64_t el = mach_absolute_time() - t0;
++		if (done) {
++			if (waited) {
++				sAsyncStat.waits++;
++				sAsyncStat.waitAbs += el;
++			}
++			return kIOReturnSuccess;
++		}
++		if (el >= limit) {
++			if (left > 0) {
++				sAsyncStat.waitTimeouts++;
++			}
++			return kIOReturnTimeout;
++		}
++		waited = true;
++		if (el < spinEnd) {
++			IODelay(5);
++		} else {
++			IOSleep(1);
++		}
++	}
++}
++
+ IOReturn
+ AnsuzGPUUserClient::selSyncobjReset(struct panthor_syncobj_array *a)
+ {
+@@ -2257,6 +2610,7 @@ AnsuzGPUUserClient::selSyncobjReset(struct panthor_syncobj_array *a)
+ 		if (copyin((user_addr_t)(a->handles + (uint64_t)i * 4u), &h, 4u) == 0 &&
+ 		    h > 0u && h <= kMaxSyncobjs && fState->syncs[h - 1u].used) {
+ 			fState->syncs[h - 1u].signaled = false;
++			fState->syncs[h - 1u].pending = false;
+ 		}
+ 	}
+ 	return kIOReturnSuccess;
+@@ -2270,6 +2624,7 @@ AnsuzGPUUserClient::selSyncobjSignal(struct panthor_syncobj_array *a)
+ 		if (copyin((user_addr_t)(a->handles + (uint64_t)i * 4u), &h, 4u) == 0 &&
+ 		    h > 0u && h <= kMaxSyncobjs && fState->syncs[h - 1u].used) {
+ 			fState->syncs[h - 1u].signaled = true;
++			fState->syncs[h - 1u].pending = false;
+ 		}
+ 	}
+ 	return kIOReturnSuccess;
+@@ -2282,8 +2637,14 @@ AnsuzGPUUserClient::selSyncobjTransfer(struct panthor_syncobj_transfer *a)
+ 	    a->src_handle == 0u || a->src_handle > kMaxSyncobjs || !fState->syncs[a->src_handle - 1u].used) {
+ 		return kIOReturnBadArgument;
+ 	}
+-	fState->syncs[a->dst_handle - 1u].signaled = fState->syncs[a->src_handle - 1u].signaled;
+-	fState->syncs[a->dst_handle - 1u].value = fState->syncs[a->src_handle - 1u].value;
++	AnsuzSyncobj *src = &fState->syncs[a->src_handle - 1u], *dst = &fState->syncs[a->dst_handle - 1u];
++	(void)sync_resolve(src);
++	dst->signaled = src->signaled;
++	dst->value = src->value;
++	dst->pending = src->pending;
++	dst->pq = src->pq;
++	dst->pseq = src->pseq;
++	dst->pvalue = src->pvalue;
+ 	return kIOReturnSuccess;
+ }
+ 
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index a4e85d7..6d74576 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -494,7 +494,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	}
+ 	IOLockUnlock(fb->fLock);
+ 	if (rec != NULL) {
+-		sweet_gpu_display_lock();
++		sweet_gpu_display_lock_idle(30000u);   /* async GPU jobs: copy only while none runs */
+ 		fb->present(rec);
+ 		sweet_gpu_display_unlock();
+ 		fb->kickMtkDsiTe();
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index c649461..d754ea2 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -242,10 +242,63 @@ sweet_gpu_jobs_started(void)
+ 	return sweet_gpu_started;
+ }
+ 
++static bool (*volatile sweet_gpu_busy_fn)(void);
++
++void
++sweet_gpu_set_busy_fn(bool (*fn)(void))
++{
++	sweet_gpu_busy_fn = fn;
++}
++
++void
++sweet_gpu_job_started(void)
++{
++	sweet_gpu_started++;
++}
++
++/* Async: a job seen in flight counts as ending now (the check runs at least every vsync). */
++static bool
++sweet_gpu_busy_now(void)
++{
++	bool (*fn)(void) = sweet_gpu_busy_fn;
++	if (fn != NULL && fn()) {
++		sweet_gpu_last_end = mach_absolute_time();
++		return true;
++	}
++	return false;
++}
++
+ bool
+ sweet_gpu_idle_for(uint64_t abstime)
+ {
+-	return sweet_gpu_running == 0 && mach_absolute_time() - sweet_gpu_last_end >= abstime;
++	if (sweet_gpu_running != 0 || sweet_gpu_busy_now()) {
++		return false;
++	}
++	return mach_absolute_time() - sweet_gpu_last_end >= abstime;
++}
++
++void
++sweet_gpu_display_lock_idle(uint32_t maxUs)
++{
++	sweet_gpu_display_lock();
++	for (uint32_t us = 0; us < maxUs && sweet_gpu_busy_now(); us += 20u) {
++		IODelay(20);
++	}
++}
++
++void
++sweet_gpu_wait_idle(uint32_t maxUs)
++{
++	uint32_t us = 0;
++	while (us < maxUs && sweet_gpu_busy_now()) {
++		if (us < 2000u) {
++			IODelay(20);
++			us += 20u;
++		} else {
++			IOSleep(1);
++			us += 1000u;
++		}
++	}
+ }
+ 
+ static SweetSurface *
+@@ -882,6 +935,8 @@ IOSurfaceRootUserClient::trapLock(void *id, __unused void *options, void *seedOu
+ 	if (s == NULL) {
+ 		return kIOReturnNotFound;
+ 	}
++	/* A CPU reader must not see a surface that queued GPU jobs are still drawing (async submit). */
++	sweet_gpu_wait_idle(20000u);
+ 	IOReturn ret = sweet_surface_seed_out(s, seedOut, false);
+ 	s->release();
+ 	return ret;
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 032e847..ae213b7 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -66,6 +66,17 @@ void     sweet_gpu_job_end(void);
+ uint32_t sweet_gpu_jobs_started(void);
+ bool     sweet_gpu_idle_for(uint64_t abstime);
+ 
++/*
++ * Asynchronous GPU jobs (AnsuzGPU, ansuz_gpu_async): jobs run after the submit returns, so the
++ * GPU driver registers a "jobs in flight?" check. sweet_gpu_job_started counts a queued job;
++ * sweet_gpu_display_lock_idle takes the lock above and waits (up to maxUs) for the GPU to go idle;
++ * sweet_gpu_wait_idle waits without the lock (IOSurface CPU locks).
++ */
++void     sweet_gpu_set_busy_fn(bool (*fn)(void));
++void     sweet_gpu_job_started(void);
++void     sweet_gpu_display_lock_idle(uint32_t maxUs);
++void     sweet_gpu_wait_idle(uint32_t maxUs);
++
+ /*
+  * Publish physical memory (the panel framebuffer) as a surface. Returns a
+  * retained surface that stays in the id table until released by the caller
