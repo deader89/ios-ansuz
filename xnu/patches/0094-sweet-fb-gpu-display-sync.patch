@@ -1,0 +1,160 @@
+From: ios-ansuz
+Subject: [PATCH] SweetFB: no panel copy during GPU jobs; SwapWait waits for the panel
+
+Brief black/white lines when switching apps or opening side menus: a swap
+only records the frame and the 30 Hz vsync copies it later, so the copy
+could run while a GPU job was still writing that surface, and the
+compositor was never told when a swap had reached the panel.
+
+- sweet_gpu_display_lock/unlock (SweetSurface): AnsuzGPU holds it from the
+  doorbell until the job completes, SweetFramebuffer while it copies the
+  layers to the panel. A frame is never copied while the GPU writes it.
+- SwapWait (sel 6) blocks until the swap (or a later one) has been copied
+  to the panel, at most 50 ms, never while the display is off and only for
+  swap ids that were handed out. Its first calls and the wait/timeout counts
+  are logged.
+
+diff --git a/iokit/Kernel/arm/AnsuzGPU.cpp b/iokit/Kernel/arm/AnsuzGPU.cpp
+index 9b6d586..eb8d1e5 100644
+--- a/iokit/Kernel/arm/AnsuzGPU.cpp
++++ b/iokit/Kernel/arm/AnsuzGPU.cpp
+@@ -2003,6 +2003,8 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 			volatile uint64_t *rbIn = (volatile uint64_t *)qu->rbInCpuVa;
+ 			rbIn[0] = qu->insert;
+ 			m_dcache_clean(qu->rbInCpuVa, GPU_PAGE_SZ);
++			/* No panel copy while the job runs (it may write a surface being presented). */
++			sweet_gpu_display_lock();
+ 			m_wr32(hw->doorbells, (uint32_t)qu->doorbell * 0x10000u, 1u);
+ 
+ 			static uint32_t sSubmitLogs = 0;
+@@ -2039,6 +2041,7 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 				}
+ 				IOSleep(1);
+ 			}
++			sweet_gpu_display_unlock();
+ 			uint64_t tWait = mach_absolute_time() - tWait0;
+ 			if (ok) {
+ 				uint64_t tPost0 = mach_absolute_time(), postBytes = 0;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 95f2de6..1d04ee8 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -118,6 +118,8 @@ public:
+ 	IOLock       *fLock;            /* swaps and client list */
+ 	OSArray      *fClients;
+ 	uint32_t      fSwapID;
++	uint32_t      fShownID;       /* last swap copied to the panel (or superseded) */
++	uint32_t      fSwapWaits, fSwapWaitTimeouts;
+ 	bool          fConsolePaused;
+ 	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
+ 	bool          fDirty;
+@@ -294,7 +296,14 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	}
+ 	IOLockUnlock(fb->fLock);
+ 	if (rec != NULL) {
++		sweet_gpu_display_lock();
+ 		fb->present(rec);
++		sweet_gpu_display_unlock();
++		/* Frame on the panel: this swap and every earlier one are complete (SwapWait). */
++		IOLockLock(fb->fLock);
++		memcpy(&fb->fShownID, rec + 0x50, 4);   /* swap id */
++		IOLockWakeup(fb->fLock, &fb->fShownID, false);
++		IOLockUnlock(fb->fLock);
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+ 	} else if (console_tick) {
+ 		fb->flushMtkDsi();
+@@ -347,7 +356,8 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	fDirty = true;
+ 	IOLockUnlock(fLock);
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
+-		IOLog("SWEET FB: %llu swaps\n", sweet_fb_swap_count);
++		IOLog("SWEET FB: %llu swaps, swap waits %u (timeouts %u)\n", sweet_fb_swap_count,
++		    fSwapWaits, fSwapWaitTimeouts);
+ 	}
+ }
+ 
+@@ -628,7 +638,34 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
+ 		}
+ 		break;
+-	case kSweetFBSwapWait:
++	case kSweetFBSwapWait: {
++		/*
++		 * Block until the swap is on the panel: the compositor must not draw into a surface
++		 * the next vsync is still going to copy. Bounded, and skipped for ids not handed out.
++		 */
++		uint32_t id = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
++		static uint32_t sWaitLogs = 0;
++		if (sWaitLogs < 8u) {
++			sWaitLogs++;
++			IOLog("SWEET FB: SwapWait id %u args 0x%llx 0x%llx (swap %u shown %u)\n", id,
++			    args->scalarInputCount > 1 ? args->scalarInput[1] : 0ull,
++			    args->scalarInputCount > 2 ? args->scalarInput[2] : 0ull, fFB->fSwapID, fFB->fShownID);
++		}
++		IOLockLock(fFB->fLock);
++		fFB->fSwapWaits++;
++		uint64_t deadline;
++		clock_interval_to_deadline(50, kMillisecondScale, &deadline);
++		while (id != 0 && (int32_t)(fFB->fSwapID - id) >= 0 && (int32_t)(fFB->fShownID - id) < 0 &&
++		    !fFB->fPowerOff) {
++			if (IOLockSleepDeadline(fFB->fLock, &fFB->fShownID, deadline, THREAD_UNINT) ==
++			    THREAD_TIMED_OUT) {
++				fFB->fSwapWaitTimeouts++;
++				break;
++			}
++		}
++		IOLockUnlock(fFB->fLock);
++		break;
++	}
+ 	default:
+ 		break;
+ 	}
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 7f90c56..61c0c6b 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -195,6 +195,26 @@ sweet_surface_init_lock(void)
+ 	}
+ }
+ 
++static IOLock *sweet_gpu_display_mutex;
++
++void
++sweet_gpu_display_lock(void)
++{
++	if (sweet_gpu_display_mutex == NULL) {
++		IOLock *lock = IOLockAlloc();
++		if (!OSCompareAndSwapPtr(NULL, lock, &sweet_gpu_display_mutex)) {
++			IOLockFree(lock);
++		}
++	}
++	IOLockLock(sweet_gpu_display_mutex);
++}
++
++void
++sweet_gpu_display_unlock(void)
++{
++	IOLockUnlock(sweet_gpu_display_mutex);
++}
++
+ static SweetSurface *
+ sweet_surface_alloc(void)
+ {
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index fbcdfac..3520e80 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -50,6 +50,13 @@ public:
+ /* Retained surface for an id, or NULL. */
+ SweetSurface *sweet_surface_copy(uint32_t id);
+ 
++/*
++ * GPU/display exclusion: the GPU driver holds it while a job runs, the framebuffer while it
++ * copies surfaces to the panel, so a frame is never copied while the GPU writes to it.
++ */
++void sweet_gpu_display_lock(void);
++void sweet_gpu_display_unlock(void);
++
+ /*
+  * Publish physical memory (the panel framebuffer) as a surface. Returns a
+  * retained surface that stays in the id table until released by the caller
