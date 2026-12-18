@@ -453,3 +453,57 @@ patch_file(
     "for v in 4 5 6 7 9 10 11 12 13 14; do",
 )
 
+
+# 7. Fix fd-table leak in libdrm-xnu: Mesa close()s prime/surface fds directly, so g_surf[] entries were never freed.
+#    After 256 exports (one per panfrost_batch_submit touching a shared BO) drmPrimeHandleToFD failed with EMFILE and
+#    every later batch failed (backboardd frozen on the boot progress bar). A freshly returned fd number cannot belong
+#    to any live entry, so drop stale entries with the same number; if the table is full, reclaim closed fds.
+patch_file(
+    "libdrm-xnu/src/xf86drm_xnu.c",
+    "static pthread_mutex_t g_surf_lock = PTHREAD_MUTEX_INITIALIZER;\n",
+    "static pthread_mutex_t g_surf_lock = PTHREAD_MUTEX_INITIALIZER;\n"
+    "\n"
+    "// Called with g_surf_lock held, for an fd the kernel just returned: returns a free slot or -1.\n"
+    "static int surf_slot_for(int fd)\n"
+    "{\n"
+    "    int free_i = -1;\n"
+    "    for (unsigned i = 0; i < 256; i++) {\n"
+    "        if (g_surf[i].fd == fd) g_surf[i].fd = 0;   // stale: that fd number was closed and is now reused\n"
+    "        if (!g_surf[i].fd && free_i < 0) free_i = (int)i;\n"
+    "    }\n"
+    "    if (free_i >= 0) return free_i;\n"
+    "    for (unsigned i = 0; i < 256; i++)              // full: reclaim entries whose fd was closed\n"
+    "        if (fcntl(g_surf[i].fd, F_GETFD) == -1 && errno == EBADF) { g_surf[i].fd = 0; if (free_i < 0) free_i = (int)i; }\n"
+    "    return free_i;\n"
+    "}\n",
+)
+patch_file(
+    "libdrm-xnu/src/xf86drm_xnu.c",
+    "    for (unsigned i = 0; i < 256; i++) if (!g_surf[i].fd) { g_surf[i] = (SurfaceFd){ fd, surface_id, plane }; break; }\n",
+    "    int si = surf_slot_for(fd);\n"
+    "    if (si >= 0) g_surf[si] = (SurfaceFd){ fd, surface_id, plane };\n",
+)
+patch_file(
+    "libdrm-xnu/src/xf86drm_xnu.c",
+    "    unsigned i = 0;\n"
+    "    for (; i < 256 && g_surf[i].fd; i++) {}\n"
+    "    if (i < 256) g_surf[i] = (SurfaceFd){ .fd = fd, .is_user = true, .addr = addr, .size = size };\n"
+    "    pthread_mutex_unlock(&g_surf_lock);\n"
+    "    if (i == 256) { close(fd); return -1; }\n",
+    "    int i = surf_slot_for(fd);\n"
+    "    if (i >= 0) g_surf[i] = (SurfaceFd){ .fd = fd, .is_user = true, .addr = addr, .size = size };\n"
+    "    pthread_mutex_unlock(&g_surf_lock);\n"
+    "    if (i < 0) { close(fd); return -1; }\n",
+)
+patch_file(
+    "libdrm-xnu/src/xf86drm_xnu.c",
+    "    unsigned i = 0;\n"
+    "    for (; i < 256 && g_surf[i].fd; i++) {}\n"
+    "    if (i < 256) g_surf[i] = (SurfaceFd){ fd, 0, 0, true, handle };\n"
+    "    pthread_mutex_unlock(&g_surf_lock);\n"
+    "    if (i == 256) { close(fd); return -1; }\n",
+    "    int i = surf_slot_for(fd);\n"
+    "    if (i >= 0) g_surf[i] = (SurfaceFd){ fd, 0, 0, true, handle };\n"
+    "    pthread_mutex_unlock(&g_surf_lock);\n"
+    "    if (i < 0) { close(fd); return -1; }\n",
+)

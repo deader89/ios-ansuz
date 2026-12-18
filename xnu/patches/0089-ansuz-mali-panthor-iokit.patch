@@ -352,7 +352,7 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +#endif /* _ANSUZ_GPU_H */
 --- /dev/null
 +++ b/iokit/Kernel/arm/AnsuzGPU.cpp
-@@ -0,0 +1,1883 @@
+@@ -0,0 +1,1886 @@
 +/*
 + * Volla Phone Plinius Plus (ansuz / MT6878):
 + *   MappleGPUAccelerator (IOAcceleratorES) — Mali-G615 MC2 Panthor CSF Driver
@@ -1958,6 +1958,9 @@ Subject: [PATCH] Add MappleGPUAccelerator (IOAcceleratorES) Panthor CSF driver f
 +		return kIOReturnBadArgument;
 +	}
 +	AnsuzGroup *g = &fState->groups[a->group_handle - 1u];
++	if ((g->state & 1u) != 0u) {
++		return kIOReturnAborted; /* group TIMEDOUT: fail fast, don't stall the client 1 s per submit */
++	}
 +	struct ansuz_gpu_hw *hw = ansuz_gpu_get_hw();
 +	uint32_t qStride = a->queue_submits.stride ?
 +	    a->queue_submits.stride : (uint32_t)sizeof(struct panthor_queue_submit);

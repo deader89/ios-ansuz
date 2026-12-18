@@ -30,7 +30,11 @@ jobs:
 
       - name: Clone open-mapple/mapple_gpu_mali
         run: |
-          git clone --depth 1 https://github.com/open-mapple/mapple_gpu_mali.git mapple_gpu_mali
+          # Pinned: apply-panthor.py asserts exact source hunks of this commit.
+          MAPPLE_GPU_MALI_REV=f893fed9bd8ff26daf1a3303e42b96ac29335b8b
+          git init -q mapple_gpu_mali
+          git -C mapple_gpu_mali fetch -q --depth 1 https://github.com/open-mapple/mapple_gpu_mali.git "$MAPPLE_GPU_MALI_REV"
+          git -C mapple_gpu_mali checkout -q FETCH_HEAD
 
       - name: Apply Ansuz Mali-G615 (Panthor CSF) patches
         run: |
