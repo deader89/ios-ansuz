@@ -1,0 +1,80 @@
+From: ios-ansuz
+Subject: [PATCH] SweetFB: wait for the panel's TE on the right DSI status bit
+
+The tearing line is still there: a slow-motion photo shows the previous
+frame above it and the new one below, where the 6.9 ms panel write crossed
+the panel's own refresh scan. 0097 tried to start transfers on TE but
+polled DSI_INTSTA bit 4, which on this MediaTek DSI is FRAME_DONE (set only
+by a finished transfer), so at boot it saw "no TE" and switched itself off.
+TE_RDY is bit 2: the boot dump shows INTSTA = 0x4, TE latched with no
+transfer running.
+
+- Poll TE_RDY (bit 2).
+- The boot TE measurement gives the TE period; before each transfer, sleep
+  until ~1.5 ms before the predicted TE and poll only then, instead of
+  spinning up to a whole frame on a CPU.
+- Unchanged: TE sync switches itself off when TE does not arrive at boot or
+  most waits time out; mtkdsi_te=0 disables it.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 6d74576..7ce586e 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -59,7 +59,7 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ #define MT6878_DSI_START_OFF            0x00u
+ #define MT6878_MUTEX0_EN_OFF            0x20u
+ #define MT6878_DSI_INTSTA_OFF           0x0cu
+-#define MT6878_DSI_EXT_TE_RDY           (1u << 4)   /* latched; cleared by writing 0 */
++#define MT6878_DSI_EXT_TE_RDY           (1u << 2)   /* TE_RDY (MediaTek layout; bit 4 is FRAME_DONE); latched, cleared by writing 0 */
+ #define MT6878_DSI_BUSY                 (1u << 31)
+ 
+ enum {
+@@ -148,6 +148,8 @@ public:
+ 	void kickMtkDsiTe();
+ 	int32_t waitMtkDsiTe(uint32_t timeoutUs);
+ 	bool          fTeSync;        /* wait for the panel's TE before a transfer */
++	uint64_t      fTeLast;        /* mach time of the last TE seen */
++	uint64_t      fTePeriod;      /* measured TE period (mach time), 0 = unknown */
+ 	uint32_t      fTeWaits, fTeTimeouts, fTeBusy, fTeMaxUs;
+ 	uint64_t      fTeSumUs;
+ };
+@@ -236,6 +238,10 @@ AppleCLCD::start(IOService *provider)
+ 		if (fTeSync) {
+ 			int32_t a = waitMtkDsiTe(40000u), b = waitMtkDsiTe(40000u), c = waitMtkDsiTe(40000u);
+ 			IOLog("SWEET DSI: TE sync on (mtkdsi_te=1), TE waits at boot %d %d %d us\n", a, b, c);
++			if (b > 5000 && c > 5000) {
++				/* consecutive waits = TE period (each wait starts right after the previous TE) */
++				nanoseconds_to_absolutetime((uint64_t)(b + c) * 500u, &fTePeriod);
++			}
+ 			if (a < 0 && b < 0 && c < 0) {
+ 				fTeSync = false;
+ 				IOLog("SWEET DSI: no TE seen, transfers start without TE sync\n");
+@@ -355,6 +361,7 @@ AppleCLCD::waitMtkDsiTe(uint32_t timeoutUs)
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+ 		uint32_t us = (uint32_t)(ns / 1000u);
+ 		if (*sta & MT6878_DSI_EXT_TE_RDY) {
++			fTeLast = mach_absolute_time();
+ 			return (int32_t)us;
+ 		}
+ 		if (us >= timeoutUs) {
+@@ -378,6 +385,20 @@ AppleCLCD::kickMtkDsiTe()
+ 				IODelay(10);
+ 			}
+ 		}
++		if (fTePeriod != 0 && fTeLast != 0) {
++			/* Sleep until ~1.5 ms before the next predicted TE, then poll (no 16 ms spin per frame). */
++			uint64_t now = mach_absolute_time(), next = fTeLast, guard;
++			nanoseconds_to_absolutetime(1500ull * NSEC_PER_USEC, &guard);
++			while (next <= now) {
++				next += fTePeriod;
++			}
++			uint64_t ns;
++			absolutetime_to_nanoseconds(next - now, &ns);
++			if (next - now > 2u * guard) {
++				absolutetime_to_nanoseconds(next - now - guard, &ns);
++				IOSleep((uint32_t)(ns / NSEC_PER_MSEC));
++			}
++		}
+ 		int32_t us = waitMtkDsiTe(20000u);
+ 		fTeWaits++;
+ 		if (us < 0) {
