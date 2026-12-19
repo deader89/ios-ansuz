@@ -1,0 +1,142 @@
+From: ios-ansuz
+Subject: [PATCH] SweetFB: measure the CPU clocks, dump cpufreq-hw
+
+iOS has no CPU DVFS driver on MT6878, and the ADT lists all 8 cores as
+one cluster of one type. At 20 s and 100 s of uptime, dump both
+cpufreq-hw performance domains (0x11bc10, 0x11bd30: frequency table,
+enable, requested perf state, HW state) and time a chain of dependent
+adds on each core, bound to it with interrupts off, to get every core's
+real clock.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index fb23cdd..f43f17a 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -181,6 +181,8 @@ public:
+ 
+ OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
+ 
++static void sweet_cpuclk_start(void);   /* CPU clock check, defined below */
++
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
+@@ -235,6 +237,7 @@ AppleCLCD::start(IOService *provider)
+ 		fMutexRegs = ml_io_map(MT6878_DISP_MUTEX0_PHYS, 0x1000);
+ 		dumpMtkDsi("boot");
+ 		ovlDumpAndClean();
++		sweet_cpuclk_start();
+ 		uint32_t te = 1;
+ 		PE_parse_boot_argn("mtkdsi_te", &te, sizeof(te));
+ 		fTeSync = (te != 0);
+@@ -299,6 +302,110 @@ AppleCLCD::dumpMtkDsi(const char *tag)
+  * 0-3) of every enabled layer whose address (0xf40 + 0x20 * n) is not the framebuffer, provided
+  * some layer does show the framebuffer.
+  */
++/*
++ * CPU clock check: MT6878 has 4 small cores (MPIDR 0x000-0x300, DT capacity 267) and 4 big ones
++ * (0x400-0x700, capacity 1024) in two cpufreq-hw performance domains (DT performance-controller:
++ * 0x11bc10 and 0x11bd30, 0x120 bytes each). iOS has no CPU DVFS driver, so the cores keep whatever
++ * the bootloader/MCUPM set. At 20 s and 100 s of uptime: dump both domains (Linux
++ * mediatek-cpufreq-hw layout: LUT 32 x u32 at 0x00 with MHz in bits 0-11, ENABLE 0x84,
++ * PERF_STATE 0x88, HW_STATE 0x8c) and time a chain of dependent adds on every core, bound to it,
++ * interrupts off: cycles / time = the core's real clock.
++ */
++extern "C" {
++	processor_t cpu_to_processor(int cpu);
++	processor_t thread_bind(processor_t processor);
++	int cpu_number(void);
++	extern unsigned int real_ncpus;
++}
++
++static uint32_t
++sweet_cpuclk_mhz_here(void)
++{
++	uint32_t best = 0;
++	for (int r = 0; r < 3; r++) {
++		boolean_t ie = ml_set_interrupts_enabled(FALSE);
++		uint64_t n = 500000, x = 0, t0 = mach_absolute_time();
++		__asm__ volatile(
++			"1:\n"
++			"add %1, %1, #1\n add %1, %1, #1\n add %1, %1, #1\n add %1, %1, #1\n"
++			"add %1, %1, #1\n add %1, %1, #1\n add %1, %1, #1\n add %1, %1, #1\n"
++			"add %1, %1, #1\n add %1, %1, #1\n add %1, %1, #1\n add %1, %1, #1\n"
++			"add %1, %1, #1\n add %1, %1, #1\n add %1, %1, #1\n add %1, %1, #1\n"
++			"subs %0, %0, #1\n b.ne 1b\n"
++			: "+r"(n), "+r"(x) :: "cc");
++		uint64_t t1 = mach_absolute_time(), ns = 0;
++		ml_set_interrupts_enabled(ie);
++		absolutetime_to_nanoseconds(t1 - t0, &ns);
++		uint32_t mhz = ns ? (uint32_t)(500000ull * 16ull * 1000ull / ns) : 0;   /* 16 dependent adds per loop */
++		best = mhz > best ? mhz : best;
++	}
++	return best;
++}
++
++static void
++sweet_cpuclk_report(const char *tag)
++{
++	static const uint64_t kDom[2] = { 0x11bc10ULL, 0x11bd30ULL };
++	for (int d = 0; d < 2; d++) {
++		vm_offset_t r = ml_io_map(kDom[d], 0x1000);   /* page-aligned inside */
++		if (!r) {
++			continue;
++		}
++		volatile uint32_t *w = (volatile uint32_t *)r;
++		char lut[200];
++		int o = 0;
++		lut[0] = 0;
++		for (int i = 0; i < 32 && o < (int)sizeof(lut) - 8; i++) {
++			uint32_t v = w[i];
++			if (v) {
++				o += snprintf(lut + o, sizeof(lut) - (size_t)o, " %u", v & 0xfffu);
++			}
++		}
++		uint32_t ps = w[0x88 / 4];
++		IOLog("SWEET CPUCLK %s: domain %d LUT MHz:%s | enable %08x perf_state %u (%u MHz) hw_state %08x latency %08x\n",
++		    tag, d, lut, w[0x84 / 4], ps, ps < 32 ? (w[ps] & 0xfffu) : 0, w[0x8c / 4], w[0x110 / 4]);
++		for (int off = 0x90; off < 0x120; off += 0x20) {
++			IOLog("SWEET CPUCLK %s: domain %d %03x: %08x %08x %08x %08x %08x %08x %08x %08x\n", tag, d, off,
++			    w[off / 4], w[off / 4 + 1], w[off / 4 + 2], w[off / 4 + 3], w[off / 4 + 4], w[off / 4 + 5],
++			    w[off / 4 + 6], w[off / 4 + 7]);
++		}
++	}
++	char line[160];
++	int o = 0;
++	line[0] = 0;
++	for (unsigned int c = 0; c < real_ncpus && c < 8u; c++) {
++		processor_t p = cpu_to_processor((int)c);
++		if (p == NULL) {
++			continue;
++		}
++		thread_bind(p);
++		thread_block(THREAD_CONTINUE_NULL);
++		uint32_t mhz = sweet_cpuclk_mhz_here();
++		o += snprintf(line + o, sizeof(line) - (size_t)o, " cpu%d=%u", cpu_number(), mhz);
++	}
++	thread_bind(PROCESSOR_NULL);
++	thread_block(THREAD_CONTINUE_NULL);
++	IOLog("SWEET CPUCLK %s: %u cores online, measured MHz:%s\n", tag, real_ncpus, line);
++}
++
++static void
++sweet_cpuclk_thread(void *, wait_result_t)
++{
++	IOSleep(20000);
++	sweet_cpuclk_report("t20");
++	IOSleep(80000);
++	sweet_cpuclk_report("t100");
++}
++
++static void
++sweet_cpuclk_start(void)
++{
++	thread_t t = NULL;
++	if (kernel_thread_start(sweet_cpuclk_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
++}
++
+ extern "C" { uint32_t sweet_fb_presents = 0, sweet_fb_same = 0; }   /* panel copies / unchanged ones, read by AnsuzGPU's RATE log */
+ 
+ /*
