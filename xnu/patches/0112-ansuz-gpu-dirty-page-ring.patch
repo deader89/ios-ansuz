@@ -1,0 +1,289 @@
+From: ios-ansuz
+Subject: [PATCH] AnsuzGPU: dirty-page ring instead of scanning every page per submit
+
+0109 measured ~450 us of pre-submit work per GROUP_SUBMIT while swiping
+(100-400 submits/s): a scan of all pages of 800-1400 BOs for the CPU
+touched ones, against ~20 us of actual cleaning. 0110 (faster scan) gave
+nothing: the per-page cost is the scan itself.
+
+- pmap_data.h ppattr_set_bits(): when a page counted in ansuz_gpu_track
+  gets its referenced or modified bit (the first CPU touch after the GPU
+  driver cleared them), call ansuz_gpu_refmod_hook(pai).
+- AnsuzGPU (boot-arg ansuz_gpu_ring=1): count the pages of every BO page
+  list in ansuz_gpu_track; the hook appends the page to a lock-free ring.
+  Before a job the ring is drained: each page is re-armed (bits cleared)
+  and cleaned+invalidated.
+- The full scan still runs after a BO was created, imported or mapped,
+  when a client has BOs without a page list, and after a ring overflow.
+- PRESCAN line: full scans per 500 submits, ring pages per submit.
+
+diff --git a/iokit/Kernel/arm/AnsuzGPU.cpp b/iokit/Kernel/arm/AnsuzGPU.cpp
+index fa0edcf..dc899f2 100644
+--- a/iokit/Kernel/arm/AnsuzGPU.cpp
++++ b/iokit/Kernel/arm/AnsuzGPU.cpp
+@@ -184,7 +184,7 @@ static struct {
+ } sAsyncStat;
+ 
+ /* heat hunt: pre-submit pages scanned / BOs scanned / whole-BO cleans, logged with SUBMITSTAT */
+-static struct { uint64_t pages, bos, wholeBytes, cleanAbs; } sPreScan;
++static struct { uint64_t pages, bos, wholeBytes, cleanAbs, ringPages, fulls; } sPreScan;
+ 
+ static void
+ submit_stat_account(uint64_t pre, uint64_t wait, uint64_t post, uint64_t preBytes, uint64_t postBytes, bool spinHit)
+@@ -219,8 +219,10 @@ submit_stat_account(uint64_t pre, uint64_t wait, uint64_t post, uint64_t preByte
+ 		    sAsyncStat.waits, sAsyncStat.waits ? abs_to_us(sAsyncStat.waitAbs) / sAsyncStat.waits : 0ull,
+ 		    sAsyncStat.waitTimeouts, sAsyncStat.ringWaits, sAsyncStat.depWaits, sAsyncStat.idleWaits,
+ 		    sAsyncStat.serialWaits, sAsyncStat.maxInflight);
+-		IOLog("ANSUZ GPU: PRESCAN per submit: %llu BOs, %llu pages scanned, clean+clear %llu us, whole-BO cleans %llu KB\n",
+-		    sPreScan.bos / n, sPreScan.pages / n, abs_to_us(sPreScan.cleanAbs) / n, (sPreScan.wholeBytes / n) >> 10);
++		IOLog("ANSUZ GPU: PRESCAN per submit: %llu BOs, %llu pages scanned, clean+clear %llu us, whole-BO cleans %llu KB; "
++		    "full scans %llu/%u, ring pages %llu\n",
++		    sPreScan.bos / n, sPreScan.pages / n, abs_to_us(sPreScan.cleanAbs) / n, (sPreScan.wholeBytes / n) >> 10,
++		    sPreScan.fulls, n, sPreScan.ringPages / n);
+ 		bzero(&sPreScan, sizeof(sPreScan));
+ 		bzero(&sAsyncStat, sizeof(sAsyncStat));
+ 		bzero(&sSubmitStat, sizeof(sSubmitStat));
+@@ -507,6 +509,122 @@ bo_post_refmod(AnsuzBO *bo)
+ 	return bytes;
+ }
+ 
++/*
++ * Dirty-page ring (boot-arg ansuz_gpu_ring=1). 0109 measured ~450 us of pre-submit scan per GROUP_SUBMIT
++ * (all pages of 800-1400 BOs, 100-400 submits/s) against ~20 us of actual cleaning. Instead, the pmap
++ * calls ansuz_gpu_refmod_hook() when a page counted in ansuz_gpu_track gets its referenced/modified
++ * bit (pmap_data.h ppattr_set_bits): that is exactly the first CPU touch after we cleared the bits.
++ * The hook appends the page to a lock-free ring; before a job, the ring is drained: each page is
++ * re-armed (bits cleared) and cleaned+invalidated, for whichever client it belongs to (cleaning is
++ * always safe). A client still does the full scan after it created, imported or mapped a BO (those
++ * start untracked), when it has BOs without a page list, and after a ring overflow.
++ */
++extern "C" {
++	volatile uint8_t *ansuz_gpu_track = NULL;
++	void ansuz_gpu_refmod_hook(unsigned int pai);
++	extern uint64_t vm_first_phys, vm_last_phys;
++}
++static constexpr uint32_t kRingSize = 16384;      /* power of two */
++static uint64_t  sRing[kRingSize];                /* ((uint32)(index + 1) << 32) | pai */
++static uint64_t  sRingHead;                       /* next index to write (atomic) */
++static uint64_t  sRingTail;                       /* next index to drain (sRingLock) */
++static uint64_t  sFullGen = 1;                    /* bumped on overflow: every client rescans fully */
++static IOLock   *sRingLock;
++static uint32_t  sTrackN;                         /* entries in ansuz_gpu_track */
++static volatile SInt32 sRingState;                /* 0 off/untried, 1 initializing, 2 ready, 3 disabled */
++
++extern "C" void
++ansuz_gpu_refmod_hook(unsigned int pai)
++{
++	uint64_t i = __atomic_fetch_add(&sRingHead, 1ull, __ATOMIC_RELAXED);
++	__atomic_store_n(&sRing[i & (kRingSize - 1u)], ((uint64_t)(uint32_t)(i + 1u) << 32) | pai, __ATOMIC_RELEASE);
++}
++
++static bool
++ring_ready(void)
++{
++	if (sRingState == 2) {
++		return true;
++	}
++	if (sRingState != 0 || !OSCompareAndSwap(0, 1, &sRingState)) {
++		return false;
++	}
++	uint32_t v = 0;
++	PE_parse_boot_argn("ansuz_gpu_ring", &v, sizeof(v));
++	uint64_t n = (vm_last_phys - vm_first_phys) >> PAGE_SHIFT;
++	volatile uint8_t *t = NULL;
++	if (v != 0 && n > 0 && n < (1ull << 31)) {
++		sRingLock = IOLockAlloc();
++		t = (volatile uint8_t *)IOMallocZeroData((vm_size_t)n);
++	}
++	if (t == NULL || sRingLock == NULL) {
++		IOLog("ANSUZ GPU: dirty-page ring off (ansuz_gpu_ring=%u)\n", v);
++		OSCompareAndSwap(1, 3, &sRingState);
++		return false;
++	}
++	sTrackN = (uint32_t)n;
++	__atomic_store_n(&ansuz_gpu_track, t, __ATOMIC_RELEASE);
++	IOLog("ANSUZ GPU: dirty-page ring on: %u pages tracked max, ring %u\n", sTrackN, kRingSize);
++	OSCompareAndSwap(1, 2, &sRingState);
++	return true;
++}
++
++static void
++track_pages(const ppnum_t *pg, uint32_t n, int delta)
++{
++	volatile uint8_t *t = ansuz_gpu_track;
++	if (t == NULL || pg == NULL) {
++		return;
++	}
++	uint64_t first = atop_64(vm_first_phys);
++	for (uint32_t i = 0; i < n; i++) {
++		uint64_t idx = (uint64_t)pg[i] - first;
++		if ((uint64_t)pg[i] < first || idx >= sTrackN) {
++			continue;
++		}
++		uint8_t *c = (uint8_t *)&t[idx];
++		uint8_t o = __atomic_load_n(c, __ATOMIC_RELAXED), nv;
++		do {
++			if (o == 255u) {
++				break;    /* saturated: stays tracked */
++			}
++			nv = (uint8_t)(delta > 0 ? o + 1u : (o ? o - 1u : 0u));
++		} while (!__atomic_compare_exchange_n(c, &o, nv, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
++	}
++}
++
++/* clean+invalidate (and re-arm) every page in the ring; returns bytes, sets *overflow */
++static uint64_t
++ring_drain(bool *overflow, uint32_t *pagesOut)
++{
++	uint64_t bytes = 0;
++	uint32_t pages = 0;
++	*overflow = false;
++	IOLockLock(sRingLock);
++	uint64_t head = __atomic_load_n(&sRingHead, __ATOMIC_ACQUIRE);
++	if (head - sRingTail > kRingSize) {
++		sRingTail = head;
++		sFullGen++;
++		*overflow = true;
++	}
++	uint64_t first = atop_64(vm_first_phys);
++	while (sRingTail < head) {
++		uint64_t e = __atomic_load_n(&sRing[sRingTail & (kRingSize - 1u)], __ATOMIC_ACQUIRE);
++		if ((uint32_t)(e >> 32) != (uint32_t)(sRingTail + 1u)) {
++			break;   /* claimed but not written yet: next time */
++		}
++		ppnum_t pn = (ppnum_t)(first + (uint32_t)e);
++		pmap_clear_refmod_options(pn, kRefmodReferenced | kRefmodModified, kPmapOptFFWired, NULL);
++		pa_cache_op(ptoa_64(pn), page_size, true);
++		bytes += page_size;
++		pages++;
++		sRingTail++;
++	}
++	IOLockUnlock(sRingLock);
++	*pagesOut = pages;
++	return bytes;
++}
++
+ /*
+  * Before the BO memory is freed: touch every page once through the kernel VA, from this thread
+  * (faults allowed), so the kernel's wired mapping has its AF back before the VM code unmaps it.
+@@ -523,6 +641,7 @@ bo_untrack(AnsuzBO *bo)
+ 	}
+ 	bo->tracked = false;
+ 	if (bo->pages != NULL) {
++		track_pages(bo->pages, bo->npages, -1);
+ 		IODeleteData(bo->pages, ppnum_t, bo->npages);
+ 		bo->pages = NULL;
+ 	}
+@@ -547,6 +666,9 @@ bo_page_list(IOBufferMemoryDescriptor *md, uint64_t size, uint32_t *outN)
+ 		pg[i] = (ppnum_t)atop_64(pa);
+ 	}
+ 	*outN = n;
++	if (ring_ready()) {
++		track_pages(pg, n, +1);
++	}
+ 	return pg;
+ }
+ 
+@@ -944,6 +1066,9 @@ public:
+ 	task_t                fTask;
+ 	struct AnsuzClientState {
+ 		AnsuzBO      bos[kMaxBOs];
++		bool         needFull;      /* BO created/imported/mapped since the last full scan */
++		bool         hasWholeBOs;   /* last full scan met BOs without a page list */
++		uint64_t     fullGen;       /* sFullGen at the last full scan */
+ 		AnsuzVM      vms[kMaxVMs];
+ 		AnsuzGroup   groups[kMaxGroups];
+ 		AnsuzHeap    heaps[kMaxHeaps];
+@@ -1325,6 +1450,7 @@ AnsuzGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
+ 			bo->mem->retain();
+ 			bo->cpuMapped = true;
+ 			bo->tracked = false;   /* a new mapping may come pre-faulted: full maintenance + re-arm next submit */
++			fState->needFull = true;
+ 			*memory = bo->mem;
+ 		}
+ 		*options = 0;
+@@ -1901,6 +2027,7 @@ AnsuzGPUUserClient::selBoCreate(struct panthor_bo_create *a)
+ 	m_dcache_flush((vm_offset_t)md->getBytesNoCopy(), (size_t)aligned);
+ 	sBoCreates++;
+ 	fState->bos[slot].used = true;
++	fState->needFull = true;
+ 	fState->bos[slot].mem = md;
+ 	fState->bos[slot].surface = NULL;
+ 	fState->bos[slot].size = aligned;
+@@ -2021,6 +2148,7 @@ AnsuzGPUUserClient::selImportIOSurface(struct panthor_import_iosurface *a)
+ 	s->memory->retain();
+ 	sBoImports++;
+ 	fState->bos[slot].used = true;
++	fState->needFull = true;
+ 	fState->bos[slot].mem = s->memory;
+ 	fState->bos[slot].surface = s;
+ 	fState->bos[slot].size = (uint64_t)s->memory->getLength();
+@@ -2500,7 +2628,21 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 			 * touched by the GPU, so they need no CPU cache maintenance.
+ 			 */
+ 			uint64_t tPre0 = mach_absolute_time(), preBytes = 0;
+-			for (uint32_t b = 0; b < kMaxBOs; b++) {
++			bool ringOn = ring_ready(), full = true;
++			if (ringOn) {
++				bool overflow = false;
++				uint32_t rp = 0;
++				preBytes += ring_drain(&overflow, &rp);
++				sPreScan.ringPages += rp;
++				full = overflow || fState->needFull || fState->hasWholeBOs || fState->fullGen != sFullGen;
++			}
++			if (full) {
++				sPreScan.fulls++;
++				fState->needFull = false;
++				fState->hasWholeBOs = false;
++				fState->fullGen = sFullGen;
++			}
++			for (uint32_t b = 0; full && b < kMaxBOs; b++) {
+ 				if (!fState->bos[b].used) {
+ 					continue;
+ 				}
+@@ -2510,6 +2652,7 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 						continue;
+ 					}
+ 					uintptr_t kva = fState->bos[b].surface->kernelAddress();
++					fState->hasWholeBOs = true;
+ 					if (kva != 0) {
+ 						m_dcache_clean((vm_offset_t)kva, (size_t)fState->bos[b].size);
+ 						sPreScan.wholeBytes += fState->bos[b].size;
+@@ -2521,6 +2664,7 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 						continue;
+ 					}
+ 					IOBufferMemoryDescriptor *bmd = OSDynamicCast(IOBufferMemoryDescriptor, fState->bos[b].mem);
++					fState->hasWholeBOs = true;
+ 					if (bmd != NULL) {
+ 						m_dcache_clean((vm_offset_t)bmd->getBytesNoCopy(), (size_t)fState->bos[b].size);
+ 						sPreScan.wholeBytes += fState->bos[b].size;
+diff --git a/osfmk/arm/pmap/pmap_data.h b/osfmk/arm/pmap/pmap_data.h
+index 2883f63..2a79a55 100644
+--- a/osfmk/arm/pmap/pmap_data.h
++++ b/osfmk/arm/pmap/pmap_data.h
+@@ -1209,11 +1209,25 @@ extern volatile pp_attr_t* pp_attr_table;
+  * @param pai The physical address index for the entry to update.
+  * @param bits The flags to set in the entry.
+  */
++/*
++ * AnsuzGPU (iokit/Kernel/arm/AnsuzGPU.cpp): pages of CPU-mapped GPU buffers are counted in
++ * ansuz_gpu_track (index = pai). When such a page gets its referenced/modified bit (first CPU touch
++ * after the GPU driver cleared it), the driver is told, so it can clean just that page before the
++ * next GPU job instead of scanning every page of every buffer.
++ */
++extern volatile uint8_t *ansuz_gpu_track;
++extern void ansuz_gpu_refmod_hook(unsigned int pai);
++
+ static inline void
+ ppattr_set_bits(unsigned int pai, pp_attr_t bits)
+ {
+ 	volatile pp_attr_t *ppattr = &pp_attr_table[pai];
++	pp_attr_t old = *ppattr;
+ 	os_atomic_or(ppattr, bits, acq_rel);
++	if (__improbable(((bits & (pp_attr_t)~old) & (PP_ATTR_REFERENCED | PP_ATTR_MODIFIED)) != 0 &&
++	    ansuz_gpu_track != NULL && ansuz_gpu_track[pai] != 0)) {
++		ansuz_gpu_refmod_hook(pai);
++	}
+ }
+ 
+ /**
