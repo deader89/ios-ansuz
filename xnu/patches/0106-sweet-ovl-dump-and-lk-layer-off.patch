@@ -1,0 +1,107 @@
+From: ios-ansuz
+Subject: [PATCH] SweetFB: dump the overlay engines, optionally drop the bootloader's layer
+
+The bootloader's "Orange State / OS Not Being Verified" warning stays on
+screen above iOS, in the same place on every screen: it is on another
+overlay layer that LK leaves enabled, while iOS only writes the
+framebuffer.
+
+- At boot, dump the four 2-layer OVL engines (MT6878 DT: disp-ovl0..3-2l
+  at 0x14002000..0x14005000; nonzero words of 0x000-0x3ff and 0xf00-0xfff)
+  and name every enabled layer (OVL_SRC_CON 0x2c bits 0-3) whose address
+  (0xf40 + 0x20 * n) is not the framebuffer.
+- Boot-arg sweetfb_ovl_kill=1 (default 0) clears those layers' enable bits,
+  only if some layer is seen showing the framebuffer.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 7ce586e..9b19224 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -146,6 +146,7 @@ public:
+ 	void dumpMtkDsi(const char *tag);
+ 	void scanMtkDsi();
+ 	void kickMtkDsiTe();
++	void ovlDumpAndClean();
+ 	int32_t waitMtkDsiTe(uint32_t timeoutUs);
+ 	bool          fTeSync;        /* wait for the panel's TE before a transfer */
+ 	uint64_t      fTeLast;        /* mach time of the last TE seen */
+@@ -232,6 +233,7 @@ AppleCLCD::start(IOService *provider)
+ 		fDsiRegs = ml_io_map(MT6878_DSI0_PHYS, 0x1000);
+ 		fMutexRegs = ml_io_map(MT6878_DISP_MUTEX0_PHYS, 0x1000);
+ 		dumpMtkDsi("boot");
++		ovlDumpAndClean();
+ 		uint32_t te = 1;
+ 		PE_parse_boot_argn("mtkdsi_te", &te, sizeof(te));
+ 		fTeSync = (te != 0);
+@@ -288,6 +290,71 @@ AppleCLCD::dumpMtkDsi(const char *tag)
+ 	}
+ }
+ 
++/*
++ * The bootloader's "Orange State" warning stays on screen above iOS: it sits on another overlay
++ * layer that LK leaves enabled (iOS only ever writes the framebuffer at fPhys). Dump the four 2-layer
++ * OVL engines (MT6878 DT: disp-ovl0..3-2l @ 0x14002000..0x14005000, nonzero words of 0x000-0x3ff
++ * and 0xf00-0xfff). With boot-arg sweetfb_ovl_kill=1, clear the enable bit (OVL_SRC_CON 0x2c bits
++ * 0-3) of every enabled layer whose address (0xf40 + 0x20 * n) is not the framebuffer, provided
++ * some layer does show the framebuffer.
++ */
++void
++AppleCLCD::ovlDumpAndClean()
++{
++	static const uint64_t kOvlPhys[4] = { 0x14002000ULL, 0x14003000ULL, 0x14004000ULL, 0x14005000ULL };
++	vm_offset_t ovl[4] = { 0, 0, 0, 0 };
++	uint32_t kill = 0;
++	PE_parse_boot_argn("sweetfb_ovl_kill", &kill, sizeof(kill));
++	bool fbSeen = false;
++	for (uint32_t o = 0; o < 4u; o++) {
++		ovl[o] = ml_io_map(kOvlPhys[o], 0x1000);
++		if (!ovl[o]) {
++			continue;
++		}
++		for (uint32_t off = 0; off < 0x1000u; off += 0x20u) {
++			if (off == 0x400u) {
++				off = 0xf00u;
++			}
++			volatile uint32_t *r = (volatile uint32_t *)(ovl[o] + off);
++			uint32_t v[8], any = 0;
++			for (uint32_t k = 0; k < 8u; k++) {
++				v[k] = r[k];
++				any |= v[k];
++			}
++			if (any) {
++				IOLog("SWEET OVL%u %03x: %08x %08x %08x %08x %08x %08x %08x %08x\n", o, off,
++				    v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
++			}
++		}
++		uint32_t src = *(volatile uint32_t *)(ovl[o] + 0x2cu);
++		for (uint32_t n = 0; n < 4u; n++) {
++			uint32_t a = *(volatile uint32_t *)(ovl[o] + 0xf40u + 0x20u * n);
++			if ((src & (1u << n)) && a == (uint32_t)fPhys) {
++				fbSeen = true;
++			}
++		}
++	}
++	for (uint32_t o = 0; o < 4u; o++) {
++		if (!ovl[o]) {
++			continue;
++		}
++		volatile uint32_t *srcCon = (volatile uint32_t *)(ovl[o] + 0x2cu);
++		uint32_t src = *srcCon, keep = src;
++		for (uint32_t n = 0; n < 4u; n++) {
++			uint32_t a = *(volatile uint32_t *)(ovl[o] + 0xf40u + 0x20u * n);
++			if ((src & (1u << n)) && a != (uint32_t)fPhys) {
++				IOLog("SWEET OVL%u: layer %u enabled at 0x%08x (not the framebuffer 0x%08x)%s\n", o, n, a,
++				    (uint32_t)fPhys, (kill && fbSeen) ? ": disabled" : "");
++				keep &= ~(1u << n);
++			}
++		}
++		if (kill && fbSeen && keep != src) {
++			*srcCon = keep;
++		}
++	}
++	IOLog("SWEET OVL: framebuffer layer %s, sweetfb_ovl_kill=%u\n", fbSeen ? "found" : "NOT found", kill);
++}
++
+ void
+ AppleCLCD::scanMtkDsi()
+ {
