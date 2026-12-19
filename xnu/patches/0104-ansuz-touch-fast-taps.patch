@@ -1,0 +1,94 @@
+From: ios-ansuz
+Subject: [PATCH] ansuz touch: don't lose fast taps and swipes
+
+Fast taps and swipes were sometimes not recognised. The FT3681 keeps only
+its latest report and the loop read it every 8 ms (plus SPI time), so:
+- a finger that lifted and landed again between two reads looked like one
+  contact jumping (the second tap became a drag): an ev 0 (press down) for
+  a contact we think is still down now sends the lift first;
+- a finger that landed and lifted between two reads left only a lift
+  report for a contact never seen: that now sends the whole tap (down,
+  16 ms, up), unless the lift was already handled;
+- the loop polls every 4 ms (battery sampling stays at ~2 s).
+"ANSUZ TOUCH: fast taps" logs how often each case happens.
+
+diff --git a/bsd/dev/ansuz_touch.c b/bsd/dev/ansuz_touch.c
+index 305cfb2..d822dec 100644
+--- a/bsd/dev/ansuz_touch.c
++++ b/bsd/dev/ansuz_touch.c
+@@ -241,7 +241,10 @@ ansuz_touch_thread(void *arg __unused, wait_result_t wr __unused)
+ 	uint8_t vtp_en = 0, vtp_vsel = 0, pmic63_id = 0, pmic69_id = 0;
+ 	bool was_down[TOUCH_MAX] = { 0 };
+ 	int last_x[TOUCH_MAX] = { 0 }, last_y[TOUCH_MAX] = { 0 };
++	uint8_t last_ev[TOUCH_MAX] = { 0 };
+ 	int logged = 0;
++	/* fast-tap accounting, logged when it changes (at most every ~4 s) */
++	uint32_t n_split = 0, n_synth = 0, n_reads = 0, n_irq_reads = 0, stat_ticks = 0, logged_split = 0, logged_synth = 0;
+ 	int prev_volup = 0, prev_func = 0, prev_pwr = 0, prev_voldown = 0;
+ 	uint8_t kreg0 = 0xFFu;
+ 	int spmi_ok = 0;
+@@ -345,8 +348,11 @@ ansuz_touch_thread(void *arg __unused, wait_result_t wr __unused)
+ 		for (uint32_t i = 0; i < TOUCH_MAX; i++) {
+ 			if (was_down[i]) { any_down = true; break; }
+ 		}
+-		if (gpio_get(PIN_IRQ) == 0 || any_down) {
++		bool irq = gpio_get(PIN_IRQ) == 0;
++		if (irq || any_down) {
+ 			uint8_t pnum;
++			n_reads++;
++			n_irq_reads += irq ? 1u : 0u;
+ 			fts_spi_read(0x01u, tbuf, FTS_TOUCH_LEN, NULL);
+ 			pnum = tbuf[1];
+ 			if (pnum <= TOUCH_MAX) {
+@@ -360,6 +366,26 @@ ansuz_touch_thread(void *arg __unused, wait_result_t wr __unused)
+ 					if (fid >= TOUCH_MAX || (x == 0 && y == 0 && ev == 3u)) {
+ 						continue;
+ 					}
++					/*
++					 * Fast taps: the chip keeps only its latest report, so between two reads a
++					 * finger can lift and land again (ev 0 = press down while we still think it
++					 * is down: send the lift first), or land and lift (ev 1 = lift for a contact
++					 * we never saw: send the whole tap; a lift we already handled stays in the report
++					 * and is not a new tap).
++					 */
++					if (ev == 0u && was_down[fid] && last_ev[fid] != 0u) {
++						sweet_hid_touch((int)fid, 0, last_x[fid], last_y[fid]);
++						was_down[fid] = false;
++						n_split++;
++					} else if (ev == 1u && !was_down[fid] && last_ev[fid] != 1u && (x != 0 || y != 0)) {
++						sweet_hid_touch((int)fid, 1, x, y);
++						ansuz_msleep(16);   /* a tap of zero length may be ignored */
++						sweet_hid_touch((int)fid, 0, x, y);
++						last_x[fid] = x;
++						last_y[fid] = y;
++						n_synth++;
++					}
++					last_ev[fid] = ev;
+ 					if (ev == 0u || ev == 2u) {
+ 						cur_down[fid] = true;
+ 						last_x[fid] = x;
+@@ -379,11 +405,21 @@ ansuz_touch_thread(void *arg __unused, wait_result_t wr __unused)
+ 				}
+ 			}
+ 		}
+-		ansuz_msleep(8);
++		if (++stat_ticks >= 1000u) {
++			stat_ticks = 0;
++			if (n_split != logged_split || n_synth != logged_synth) {
++				logged_split = n_split;
++				logged_synth = n_synth;
++				printf("ANSUZ TOUCH: fast taps: %u split, %u caught between reads (%u reads, %u on IRQ)\n",
++				    n_split, n_synth, n_reads, n_irq_reads);
++			}
++		}
++		/* 4 ms: the FT3681 reports at ~120 Hz; 8 ms polling lost quick taps and lifts */
++		ansuz_msleep(4);
+ 		if (spmi_ok) {
+-			static uint32_t bat_ticks = 249u;
++			static uint32_t bat_ticks = 499u;
+ 			static bool bat_logged = false;
+-			if (++bat_ticks >= 250u) {
++			if (++bat_ticks >= 500u) {
+ 				bat_ticks = 0;
+ 				/* MT6363 AUXADC chan[18] VSYSSNS (req=0x1109 mask=0x40, out=0x10d8..0x10d9) */
+ 				(void)spmi_write8(MT6363_SID, 0x1109u, 0x40u);
