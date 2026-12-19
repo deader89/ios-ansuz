@@ -1,0 +1,63 @@
+From: ios-ansuz
+Subject: [PATCH] AnsuzGPU ring: atomic old value in the pmap hook, mode switch
+
+0113 on the phone: pre-submit 30-84 us per submit, but one GPU hang
+(ring full, job stuck, no fault; Mesa re-initialized the context) while
+apps started. 0113 relies on the ring alone for tracked BOs, so a touch
+the hook misses is never cleaned.
+
+- ppattr_set_bits(): take the old value from the atomic OR itself
+  (__atomic_fetch_or), so a clear racing with the read can't hide a
+  fresh referenced/modified transition from the hook.
+- ansuz_gpu_ring=1: 0112 behaviour (after a BO event, scan all BOs);
+  ansuz_gpu_ring=2: 0113 behaviour (scan only untracked BOs).
+
+diff --git a/iokit/Kernel/arm/AnsuzGPU.cpp b/iokit/Kernel/arm/AnsuzGPU.cpp
+index 779638d..ee500d5 100644
+--- a/iokit/Kernel/arm/AnsuzGPU.cpp
++++ b/iokit/Kernel/arm/AnsuzGPU.cpp
+@@ -532,6 +532,7 @@ static uint64_t  sFullGen = 1;                    /* bumped on overflow: every c
+ static IOLock   *sRingLock;
+ static uint32_t  sTrackN;                         /* entries in ansuz_gpu_track */
+ static volatile SInt32 sRingState;                /* 0 off/untried, 1 initializing, 2 ready, 3 disabled */
++static uint32_t  sRingMode;                       /* ansuz_gpu_ring: 1 full scan after BO events, 2 new BOs only */
+ 
+ extern "C" void
+ ansuz_gpu_refmod_hook(unsigned int pai)
+@@ -563,8 +564,10 @@ ring_ready(void)
+ 		return false;
+ 	}
+ 	sTrackN = (uint32_t)n;
++	sRingMode = v;
+ 	__atomic_store_n(&ansuz_gpu_track, t, __ATOMIC_RELEASE);
+-	IOLog("ANSUZ GPU: dirty-page ring on: %u pages tracked max, ring %u\n", sTrackN, kRingSize);
++	IOLog("ANSUZ GPU: dirty-page ring on (mode %u: %s): %u pages tracked max, ring %u\n", v,
++	    v >= 2 ? "after BO events scan new BOs only" : "after BO events scan all", sTrackN, kRingSize);
+ 	OSCompareAndSwap(1, 2, &sRingState);
+ 	return true;
+ }
+@@ -2635,7 +2638,8 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 				preBytes += ring_drain(&overflow, &rp);
+ 				sPreScan.ringPages += rp;
+ 				/* tracked BOs report their dirty pages through the ring: only an overflow needs them all */
+-				all = overflow || fState->fullGen != sFullGen;
++				all = overflow || fState->fullGen != sFullGen ||
++				    (sRingMode < 2u && (fState->needFull || fState->hasWholeBOs));   /* mode 1 = 0112 */
+ 				full = all || fState->needFull || fState->hasWholeBOs;
+ 			}
+ 			if (full) {
+diff --git a/osfmk/arm/pmap/pmap_data.h b/osfmk/arm/pmap/pmap_data.h
+index 2a79a55..1c96c77 100644
+--- a/osfmk/arm/pmap/pmap_data.h
++++ b/osfmk/arm/pmap/pmap_data.h
+@@ -1222,8 +1222,8 @@ static inline void
+ ppattr_set_bits(unsigned int pai, pp_attr_t bits)
+ {
+ 	volatile pp_attr_t *ppattr = &pp_attr_table[pai];
+-	pp_attr_t old = *ppattr;
+-	os_atomic_or(ppattr, bits, acq_rel);
++	/* the old value from the same atomic: a racing clear can't hide a fresh touch from the hook */
++	pp_attr_t old = __atomic_fetch_or(ppattr, bits, __ATOMIC_ACQ_REL);
+ 	if (__improbable(((bits & (pp_attr_t)~old) & (PP_ATTR_REFERENCED | PP_ATTR_MODIFIED)) != 0 &&
+ 	    ansuz_gpu_track != NULL && ansuz_gpu_track[pai] != 0)) {
+ 		ansuz_gpu_refmod_hook(pai);
