@@ -1,0 +1,169 @@
+From: ios-ansuz
+Subject: [PATCH] Mali-G615 async submit: limit jobs in flight, dump stuck queues
+
+The first async boot (0100) stalled: a queue stopped at 44/54 with ten jobs
+queued, the group was marked timed out and SpringBoard's command buffers
+hung. Ten frames in flight on one queue is far more than the synchronous
+driver ever had (one) and than the tiler heap was sized for.
+
+- At most ansuz_gpu_depth (default 2) jobs in flight per queue: the CPU
+  still prepares the next job while the GPU runs the current one.
+- queue_dump(): the timeout dump as a function, extended with CSG/CS REQ
+  vs ACK (unserviced firmware events such as tiler OOM), CS status and the
+  heap address; also called when an async ring wait or idle wait gets stuck.
+
+diff --git a/iokit/Kernel/arm/AnsuzGPU.cpp b/iokit/Kernel/arm/AnsuzGPU.cpp
+index 97f8836..ebf6e5b 100644
+--- a/iokit/Kernel/arm/AnsuzGPU.cpp
++++ b/iokit/Kernel/arm/AnsuzGPU.cpp
+@@ -599,6 +599,71 @@ queue_wait_seq(AnsuzQueue *qu, uint64_t seq, uint32_t timeoutMs)
+ 	return queue_done(qu) >= seq;
+ }
+ 
++/* CS / CSG / AS state of a stuck queue (first 12 calls). REQ vs ACK shows unserviced events. */
++static void
++queue_dump(AnsuzGroup *g, uint32_t qi, AnsuzQueue *qu, AnsuzVM *vm, const char *why)
++{
++	static uint32_t sDumps = 0;
++	if (sDumps >= 12u || g->csgSlot < 0) {
++		return;
++	}
++	sDumps++;
++	struct ansuz_gpu_hw *hw = ansuz_gpu_get_hw();
++	uint32_t csgOff = 0x1000u + (uint32_t)g->csgSlot * hw->glb_group_stride;
++	volatile uint32_t *csgCtrl = (volatile uint32_t *)(hw->shared_va + csgOff);
++	m_dcache_flush(hw->shared_va, hw->shared_size);
++	uint32_t csgInVa = csgCtrl[1], csgOutVa = csgCtrl[2];
++	uint32_t csOff = csgOff + 0x40u + qi * csgCtrl[6];
++	volatile uint32_t *csCtrl = (volatile uint32_t *)(hw->shared_va + csOff);
++	uint32_t csInVa = csCtrl[1], csOutVa = csCtrl[2];
++	uint32_t csgReq = 0, csgAck = 0, creq = 0, cack = 0, cwait = 0, cblk = 0, cfault = 0, cfatal = 0, cst = 0;
++	uint64_t ccmd = 0, cfinfo = 0, cfati = 0, heap = 0;
++	if (csgInVa >= CSF_SHARED_VA && (csgInVa - CSF_SHARED_VA) + 16u <= hw->shared_size) {
++		csgReq = *(volatile uint32_t *)(hw->shared_va + (csgInVa - CSF_SHARED_VA));
++	}
++	if (csgOutVa >= CSF_SHARED_VA && (csgOutVa - CSF_SHARED_VA) + 16u <= hw->shared_size) {
++		csgAck = *(volatile uint32_t *)(hw->shared_va + (csgOutVa - CSF_SHARED_VA));
++	}
++	if (csInVa >= CSF_SHARED_VA && (csInVa - CSF_SHARED_VA) + 0x60u <= hw->shared_size) {
++		volatile uint32_t *csIn = (volatile uint32_t *)(hw->shared_va + (csInVa - CSF_SHARED_VA));
++		creq = csIn[0];
++		heap = *(volatile uint64_t *)(csIn + 18);   /* CS_HEAP_ADDRESS (0x48) */
++	}
++	if (csOutVa >= CSF_SHARED_VA && (csOutVa - CSF_SHARED_VA) + 160u <= hw->shared_size) {
++		volatile uint32_t *csOut = (volatile uint32_t *)(hw->shared_va + (csOutVa - CSF_SHARED_VA));
++		cack   = csOut[0];
++		ccmd   = *(volatile uint64_t *)(csOut + 16);
++		cwait  = csOut[18];
++		cst    = csOut[22];
++		cblk   = csOut[24];
++		cfault = csOut[32];
++		cfatal = csOut[33];
++		cfinfo = *(volatile uint64_t *)(csOut + 34);
++		cfati  = *(volatile uint64_t *)(csOut + 36);
++	}
++	m_dcache_flush(qu->rbOutCpuVa, GPU_PAGE_SZ);
++	uint64_t ext = *(volatile uint64_t *)qu->rbOutCpuVa;
++	uint32_t asSlot = (vm && vm->asSlot >= 0) ? (uint32_t)vm->asSlot : 1u;
++	uint32_t fs = m_rd32(hw->mali, MALI_AS_BASE(asSlot) + MALI_AS_FAULTSTATUS);
++	uint64_t fa = m_rd64(hw->mali, MALI_AS_BASE(asSlot) + MALI_AS_FAULTADDR_LO);
++	IOLog("ANSUZ GPU: %s csg=%d q=%u csgreq/ack=0x%x/0x%x seq=%llu/%llu ins=%llu ext=%llu req/ack=0x%x/0x%x cmd=0x%llx wait=0x%x st=0x%x blk=0x%x flt=0x%x(0x%llx) fat=0x%x(0x%llx) heap=0x%llx as%u=0x%x@0x%llx\n",
++	    why, g->csgSlot, qi, csgReq, csgAck, queue_done(qu), qu->syncSeq, qu->insert, ext, creq, cack,
++	    ccmd, cwait, cst, cblk, cfault, cfinfo, cfatal, cfati, heap, asSlot, fs, fa);
++}
++
++/* Async: most jobs queued on one queue (boot-arg ansuz_gpu_depth, default 2). */
++static uint32_t
++ansuz_gpu_depth(void)
++{
++	static uint32_t sDepth = 0;
++	if (sDepth == 0u) {
++		uint32_t v = 2;
++		PE_parse_boot_argn("ansuz_gpu_depth", &v, sizeof(v));
++		sDepth = v < 1u ? 1u : (v > 64u ? 64u : v);
++	}
++	return sDepth;
++}
++
+ /* Every queue with async work, for the display's "is the GPU busy" check. */
+ static IOLock     *sQRegLock;
+ static AnsuzQueue *sQReg[64];
+@@ -2057,8 +2122,9 @@ AnsuzGPUUserClient::waitClientIdle(const char *why)
+ 				sAsyncStat.idleWaits++;
+ 				if (!queue_wait_seq(qu, qu->syncSeq, 1000u)) {
+ 					g->state |= 1u;
+-					IOLog("ANSUZ GPU: ASYNC %s: queue stuck at %llu/%llu, group timed out\n", why,
+-					    queue_done(qu), qu->syncSeq);
++					IOLog("ANSUZ GPU: ASYNC %s: queue stuck, group timed out\n", why);
++					queue_dump(g, q, qu, (g->vmId > 0u && g->vmId <= kMaxVMs) ? &fState->vms[g->vmId - 1u] : NULL,
++					    "ASYNC stuck");
+ 				}
+ 			}
+ 		}
+@@ -2180,6 +2246,9 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 				}
+ 			}
+ 			uint64_t maxInflight = (uint64_t)(qu->ringSize / 128u) - 2u;
++			if (maxInflight > ansuz_gpu_depth()) {
++				maxInflight = ansuz_gpu_depth();
++			}
+ 			uint64_t inflight = qu->syncSeq - queue_done(qu);
+ 			if (inflight > sAsyncStat.maxInflight) {
+ 				sAsyncStat.maxInflight = inflight;
+@@ -2188,8 +2257,8 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 				sAsyncStat.ringWaits++;
+ 				if (!queue_wait_seq(qu, qu->syncSeq + 1u - maxInflight, 1000u)) {
+ 					g->state |= 1u; /* TIMEDOUT */
+-					IOLog("ANSUZ GPU: ASYNC ring full, queue stuck at %llu/%llu: group timed out\n",
+-					    queue_done(qu), qu->syncSeq);
++					queue_dump(g, qs.queue_index, qu,
++					    (g->vmId > 0u && g->vmId <= kMaxVMs) ? &fState->vms[g->vmId - 1u] : NULL, "ASYNC ring full");
+ 					return kIOReturnTimeout;
+ 				}
+ 			}
+@@ -2420,43 +2489,8 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 				submit_stat_account(tPre, tWait, mach_absolute_time() - tPost0, preBytes, postBytes, spinHit);
+ 			} else {
+ 				g->state |= 1u; /* TIMEDOUT */
+-				static uint32_t sToLogs = 0;
+-				if (sToLogs < 8u) {
+-					sToLogs++;
+-					uint32_t csgOff = 0x1000u + (uint32_t)g->csgSlot * hw->glb_group_stride;
+-					volatile uint32_t *csgCtrl = (volatile uint32_t *)(hw->shared_va + csgOff);
+-					uint32_t csgOutVa = csgCtrl[2];
+-					uint32_t csOff = csgOff + 0x40u + qs.queue_index * csgCtrl[6];
+-					volatile uint32_t *csCtrl = (volatile uint32_t *)(hw->shared_va + csOff);
+-					uint32_t csOutVa = csCtrl[2];
+-					uint32_t csgAck = 0, cack = 0, cwait = 0, cblk = 0, cfault = 0, cfatal = 0;
+-					uint64_t ccmd = 0, cfinfo = 0, cfati = 0;
+-					m_dcache_flush(hw->shared_va, hw->shared_size);
+-					if (csgOutVa >= CSF_SHARED_VA && (csgOutVa - CSF_SHARED_VA) + 16u <= hw->shared_size) {
+-						volatile uint32_t *csgOut = (volatile uint32_t *)(hw->shared_va + (csgOutVa - CSF_SHARED_VA));
+-						csgAck = csgOut[0];
+-					}
+-					if (csOutVa >= CSF_SHARED_VA && (csOutVa - CSF_SHARED_VA) + 160u <= hw->shared_size) {
+-						volatile uint32_t *csOut = (volatile uint32_t *)(hw->shared_va + (csOutVa - CSF_SHARED_VA));
+-						cack   = csOut[0];
+-						ccmd   = *(volatile uint64_t *)(csOut + 16);
+-						cwait  = csOut[18];
+-						cblk   = csOut[24];
+-						cfault = csOut[32];
+-						cfatal = csOut[33];
+-						cfinfo = *(volatile uint64_t *)(csOut + 34);
+-						cfati  = *(volatile uint64_t *)(csOut + 36);
+-					}
+-					m_dcache_flush(qu->rbOutCpuVa, GPU_PAGE_SZ);
+-					uint64_t ext = *(volatile uint64_t *)qu->rbOutCpuVa;
+-					AnsuzVM *vm = (g->vmId > 0u && g->vmId <= kMaxVMs) ? &fState->vms[g->vmId - 1u] : NULL;
+-					uint32_t asSlot = (vm && vm->asSlot >= 0) ? (uint32_t)vm->asSlot : 1u;
+-					uint32_t fs = m_rd32(hw->mali, MALI_AS_BASE(asSlot) + MALI_AS_FAULTSTATUS);
+-					uint64_t fa = m_rd64(hw->mali, MALI_AS_BASE(asSlot) + MALI_AS_FAULTADDR_LO);
+-					IOLog("ANSUZ GPU: TIMEOUT csg=%d(ack=0x%x) seq=%llu/%llu ins=%llu ext=%llu ack=0x%x cmd=0x%llx wait=0x%x blk=0x%x flt=0x%x(0x%llx) fat=0x%x(0x%llx) as%u=0x%x@0x%llx\n",
+-					    g->csgSlot, csgAck, qu->syncSeq, *syncPtr, qu->insert, ext,
+-					    cack, ccmd, cwait, cblk, cfault, cfinfo, cfatal, cfati, asSlot, fs, fa);
+-				}
++				AnsuzVM *tvm = (g->vmId > 0u && g->vmId <= kMaxVMs) ? &fState->vms[g->vmId - 1u] : NULL;
++				queue_dump(g, qs.queue_index, qu, tvm, "TIMEOUT");
+ 			}
+ 			}
+ 		}
