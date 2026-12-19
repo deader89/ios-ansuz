@@ -1,0 +1,106 @@
+From: ios-ansuz
+Subject: [PATCH] AnsuzGPU: RATE log, who keeps the GPU busy
+
+The phone runs warm with tens of thousands of GPU jobs per session. Log,
+for every 10 s window that has submits: uptime, submits and submits per
+second, panel copies (SweetFB counter sweet_fb_presents), pre-submit
+cache-maintenance time, and the submitting processes (up to 8, by pid,
+with counts). A gap between uptimes means the GPU was idle.
+
+diff --git a/iokit/Kernel/arm/AnsuzGPU.cpp b/iokit/Kernel/arm/AnsuzGPU.cpp
+index efe8ea8..b5f4443 100644
+--- a/iokit/Kernel/arm/AnsuzGPU.cpp
++++ b/iokit/Kernel/arm/AnsuzGPU.cpp
+@@ -221,6 +221,63 @@ submit_stat_account(uint64_t pre, uint64_t wait, uint64_t post, uint64_t preByte
+ 	}
+ }
+ 
++/*
++ * RATE: who keeps the GPU busy. Every 10 s window with submits logs the uptime, submits, panel
++ * copies, pre-submit cache-maintenance time and the top submitting processes. A gap in the
++ * uptimes means the GPU was idle that long.
++ */
++extern "C" {
++	extern uint32_t sweet_fb_presents;
++	void proc_selfname(char *buf, int size);
++	int proc_selfpid(void);
++}
++static struct {
++	uint64_t start, preAbs;
++	uint32_t n, presents0;
++	struct { int pid; uint32_t n; char name[17]; } p[8];
++} sRate;
++
++static void
++rate_account(uint64_t preAbs)
++{
++	uint64_t now = mach_absolute_time();
++	if (sRate.start == 0) {
++		sRate.start = now;
++		sRate.presents0 = sweet_fb_presents;
++	}
++	sRate.n++;
++	sRate.preAbs += preAbs;
++	int pid = proc_selfpid();
++	uint32_t i;
++	for (i = 0; i < 8u && sRate.p[i].n && sRate.p[i].pid != pid; i++) {
++	}
++	if (i < 8u) {
++		if (sRate.p[i].n == 0) {
++			sRate.p[i].pid = pid;
++			proc_selfname(sRate.p[i].name, sizeof(sRate.p[i].name));
++		}
++		sRate.p[i].n++;
++	}
++	uint64_t us = abs_to_us(now - sRate.start);
++	if (us < 10000000ull) {
++		return;
++	}
++	char top[160];
++	int o = 0;
++	top[0] = 0;
++	for (uint32_t k = 0; k < 8u && sRate.p[k].n; k++) {
++		o += snprintf(top + o, sizeof(top) - (size_t)o, " %s:%u", sRate.p[k].name, sRate.p[k].n);
++		if (o >= (int)sizeof(top)) {
++			break;
++		}
++	}
++	IOLog("ANSUZ GPU: RATE t=%llus %u.%u s: submits %u (%u/s), presents %u, pre-maint %llu ms;%s\n",
++	    abs_to_us(now) / 1000000ull, (uint32_t)(us / 1000000ull), (uint32_t)(us / 100000ull % 10u),
++	    sRate.n, (uint32_t)(sRate.n * 1000000ull / us), sweet_fb_presents - sRate.presents0,
++	    abs_to_us(sRate.preAbs) / 1000ull, top);
++	bzero(&sRate, sizeof(sRate));
++}
++
+ /* ---- IOAcceleratorES base class (matched by iOS Metal) ---- */
+ 
+ class IOAcceleratorES : public IOService {
+@@ -2482,6 +2539,7 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 			sSubmitLogs++;
+ 			uint32_t cidx = (g->csgSlot >= 0 && g->csgSlot < 8) ? (uint32_t)g->csgSlot : 0u;
+ 			sCsgLogs[cidx]++;
++			rate_account(tPre);
+ 			if (sCsgLogs[cidx] <= 6u || (sSubmitLogs % 50u) == 0u) {
+ 				IOLog("ANSUZ GPU: GROUP_SUBMIT #%u csg=%d(#%u) q=%u stream=0x%llx sz=%u\n",
+ 				    sSubmitLogs, g->csgSlot, sCsgLogs[cidx], qs.queue_index, qs.stream_addr, qs.stream_size);
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 9b19224..92f223c 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -298,6 +298,8 @@ AppleCLCD::dumpMtkDsi(const char *tag)
+  * 0-3) of every enabled layer whose address (0xf40 + 0x20 * n) is not the framebuffer, provided
+  * some layer does show the framebuffer.
+  */
++extern "C" { uint32_t sweet_fb_presents = 0; }   /* panel copies, read by AnsuzGPU's RATE log */
++
+ void
+ AppleCLCD::ovlDumpAndClean()
+ {
+@@ -584,6 +586,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	if (rec != NULL) {
+ 		sweet_gpu_display_lock_idle(30000u);   /* async GPU jobs: copy only while none runs */
+ 		fb->present(rec);
++		sweet_fb_presents++;
+ 		sweet_gpu_display_unlock();
+ 		fb->kickMtkDsiTe();
+ 		/* Frame on the panel: this swap and every earlier one are complete (SwapWait). */
