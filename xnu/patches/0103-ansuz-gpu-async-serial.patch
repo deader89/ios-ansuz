@@ -1,0 +1,103 @@
+From: ios-ansuz
+Subject: [PATCH] Mali-G615 async submit: one job on the GPU at a time
+
+0102 still froze: jobs stalled inside their command stream with no MMU
+fault and no unserviced CS event, on two groups (address spaces 1 and 3),
+always once a second job was queued behind a running one. The waiting
+driver never had more than one job on the GPU.
+
+ansuz_gpu_serial (default 1): before ringing a doorbell, wait until no
+queue has a job in flight. The GPU sees exactly what it saw with waiting
+submits, but the submitting thread still returns at once, so the CPU
+encodes the next job while the GPU runs. If this holds, the stalls come
+from GPU-side concurrency; if not, from the CPU side.
+ASYNCSTAT counts the serial waits. ansuz_gpu_serial=0 restores 0102.
+
+diff --git a/iokit/Kernel/arm/AnsuzGPU.cpp b/iokit/Kernel/arm/AnsuzGPU.cpp
+index bddb702..efe8ea8 100644
+--- a/iokit/Kernel/arm/AnsuzGPU.cpp
++++ b/iokit/Kernel/arm/AnsuzGPU.cpp
+@@ -179,7 +179,7 @@ abs_to_us(uint64_t t)
+ 
+ /* Async submit counters, logged and reset with SUBMITSTAT. */
+ static struct {
+-	uint32_t waits, waitTimeouts, ringWaits, depWaits, idleWaits;
++	uint32_t waits, waitTimeouts, ringWaits, depWaits, idleWaits, serialWaits;
+ 	uint64_t waitAbs, maxInflight;
+ } sAsyncStat;
+ 
+@@ -212,10 +212,10 @@ submit_stat_account(uint64_t pre, uint64_t wait, uint64_t post, uint64_t preByte
+ 		    abs_to_us(sSubmitStat.pre) / n, abs_to_us(sSubmitStat.wait) / n, abs_to_us(sSubmitStat.post) / n,
+ 		    abs_to_us(sSubmitStat.maxWait), (sSubmitStat.preBytes / n) >> 10, (sSubmitStat.postBytes / n) >> 10,
+ 		    sSubmitStat.spinHits, n);
+-		IOLog("ANSUZ GPU: ASYNCSTAT syncobj waits %u avg %llu us timeouts %u, ring waits %u, dep waits %u, idle waits %u, max in flight %llu\n",
++		IOLog("ANSUZ GPU: ASYNCSTAT syncobj waits %u avg %llu us timeouts %u, ring waits %u, dep waits %u, idle waits %u, serial waits %u, max in flight %llu\n",
+ 		    sAsyncStat.waits, sAsyncStat.waits ? abs_to_us(sAsyncStat.waitAbs) / sAsyncStat.waits : 0ull,
+ 		    sAsyncStat.waitTimeouts, sAsyncStat.ringWaits, sAsyncStat.depWaits, sAsyncStat.idleWaits,
+-		    sAsyncStat.maxInflight);
++		    sAsyncStat.serialWaits, sAsyncStat.maxInflight);
+ 		bzero(&sAsyncStat, sizeof(sAsyncStat));
+ 		bzero(&sSubmitStat, sizeof(sSubmitStat));
+ 	}
+@@ -752,6 +752,45 @@ ansuz_gpu_busy(void)
+ 	return busy;
+ }
+ 
++/*
++ * ansuz_gpu_serial (default 1): one job on the whole GPU at a time, as with waiting submits;
++ * the submitter still returns at once, so the CPU encodes the next job while the GPU runs.
++ * Waits (spin 2 ms, then 1 ms sleeps, at most timeoutMs) until no registered queue is busy.
++ */
++static int
++ansuz_gpu_serial(void)
++{
++	static int sSerial = -1;
++	if (sSerial < 0) {
++		uint32_t v = 1;
++		PE_parse_boot_argn("ansuz_gpu_serial", &v, sizeof(v));
++		sSerial = v != 0 ? 1 : 0;
++		IOLog("ANSUZ GPU: async jobs %s (ansuz_gpu_serial=%u)\n", sSerial ? "one at a time on the GPU" : "concurrent", v);
++	}
++	return sSerial;
++}
++
++static bool
++gpu_wait_all_idle(uint32_t timeoutMs)
++{
++	uint64_t t0 = mach_absolute_time(), spinEnd;
++	nanoseconds_to_absolutetime(2ull * NSEC_PER_MSEC, &spinEnd);
++	spinEnd += t0;
++	while (mach_absolute_time() < spinEnd) {
++		if (!ansuz_gpu_busy()) {
++			return true;
++		}
++		IODelay(5);
++	}
++	for (uint32_t w = 0; w < timeoutMs; w++) {
++		if (!ansuz_gpu_busy()) {
++			return true;
++		}
++		IOSleep(1);
++	}
++	return !ansuz_gpu_busy();
++}
++
+ static void
+ queue_register(AnsuzQueue *qu)
+ {
+@@ -2336,6 +2375,15 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 				}
+ 			}
+ 			queue_register(qu);
++			if (qs.stream_size > 0u && ansuz_gpu_serial() && ansuz_gpu_busy()) {
++				sAsyncStat.serialWaits++;
++				if (!gpu_wait_all_idle(1000u)) {
++					static uint32_t sSerLogs = 0;
++					if (sSerLogs++ < 8u) {
++						IOLog("ANSUZ GPU: ASYNC serial wait: another queue is stuck\n");
++					}
++				}
++			}
+ 		}
+ 		if (qs.stream_size > 0u && qs.stream_addr != 0u) {
+ 			/* Emit standard panthor ringbuf call sequence (16 instructions = 128 bytes) */
