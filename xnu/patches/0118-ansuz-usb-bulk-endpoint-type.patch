@@ -1,0 +1,41 @@
+From: ios-ansuz
+Subject: [PATCH] ansuz USB console: configure EP1 as bulk, EP2 as interrupt
+
+MTU3 encodes the endpoint type as BULK=0, INT=1, ISO=2 (mtu3_hw_regs.h),
+not with the USB descriptor values. EP1 IN/OUT were written as 2 (ISO)
+and EP2 as 3. An ISO OUT endpoint never sends a handshake: the host
+never saw the ACK, resent the same OUT packet forever (trace: 300 times
+"info<"), its write never completed (tcdrain blocked), and later
+commands never got out, the "stuck console".
+
+diff --git a/bsd/dev/ansuz_usb.c b/bsd/dev/ansuz_usb.c
+index cfac7a6..0592829 100644
+--- a/bsd/dev/ansuz_usb.c
++++ b/bsd/dev/ansuz_usb.c
+@@ -419,7 +419,7 @@ mtu3_config_bulk_eps(void)
+ 
+ 	/* EP1 IN Bulk (PIO, no DMA): FIFO at 0x40 (unit 16B -> 4) */
+ 	u_wr32(g_usb.mac, U3D_TX1CSR0, (uint32_t)maxp);
+-	u_wr32(g_usb.mac, U3D_TX1CSR1, (2u << 4)); /* BULK */
++	u_wr32(g_usb.mac, U3D_TX1CSR1, (0u << 4)); /* MTU3 TYPE_BULK = 0 (2 is ISO: no handshake) */
+ 	u_wr32(g_usb.mac, U3D_TX1CSR2, (seg << 16) | 4u);
+ 
+ 	/*
+@@ -429,7 +429,7 @@ mtu3_config_bulk_eps(void)
+ 	 * garbled replies came back as input. TX1 0x40-0x240, TX2 0x240-0x250, RX1 0x280-0x480.
+ 	 */
+ 	u_wr32(g_usb.mac, U3D_RX1CSR0, (uint32_t)maxp);
+-	u_wr32(g_usb.mac, U3D_RX1CSR1, (2u << 4)); /* BULK */
++	u_wr32(g_usb.mac, U3D_RX1CSR1, (0u << 4)); /* MTU3 TYPE_BULK = 0 (2 is ISO: no handshake) */
+ 	u_wr32(g_usb.mac, U3D_RX1CSR2, (seg << 16) | 0x28u);
+ 	printf("ANSUZ USB: bulk maxp=%u fifo ep0=%x tx=%x rx=%x info=%x\n", maxp,
+ 	    u_rd32(g_usb.mac, 0x0C04u), u_rd32(g_usb.mac, 0x0C08u), u_rd32(g_usb.mac, 0x0C0Cu),
+@@ -437,7 +437,7 @@ mtu3_config_bulk_eps(void)
+ 
+ 	/* EP2 IN Interrupt (16B): TX FIFO at 0x240 (unit 16B -> 0x24) */
+ 	u_wr32(g_usb.mac, U3D_TX2CSR0, 16u);
+-	u_wr32(g_usb.mac, U3D_TX2CSR1, (3u << 4)); /* INT */
++	u_wr32(g_usb.mac, U3D_TX2CSR1, (1u << 4)); /* MTU3 TYPE_INT = 1 */
+ 	u_wr32(g_usb.mac, U3D_TX2CSR2, (4u << 16) | 0x24u);
+ }
+ 
