@@ -1,0 +1,35 @@
+From: ios-ansuz
+Subject: [PATCH] ansuz USB console: separate EP1 OUT FIFO from EP1 IN
+
+EP1 IN and EP1 OUT were both configured at FIFO address 0x40. On this
+MTU3 TX and RX FIFOs share one SRAM: each received command overwrote
+the first bytes of the next reply (the host saw "help" in place of
+"\r\nCom"), replies arrived garbled and repeated, and the garbled text
+could reach the shell as input. Move EP1 OUT to 0x280 and log the FIFO
+capability registers.
+
+diff --git a/bsd/dev/ansuz_usb.c b/bsd/dev/ansuz_usb.c
+index bbbec54..597b5aa 100644
+--- a/bsd/dev/ansuz_usb.c
++++ b/bsd/dev/ansuz_usb.c
+@@ -422,10 +422,18 @@ mtu3_config_bulk_eps(void)
+ 	u_wr32(g_usb.mac, U3D_TX1CSR1, (2u << 4)); /* BULK */
+ 	u_wr32(g_usb.mac, U3D_TX1CSR2, (seg << 16) | 4u);
+ 
+-	/* EP1 OUT Bulk (PIO, no DMA): RX FIFO at 0x40 (unit 16B -> 4) */
++	/*
++	 * EP1 OUT Bulk (PIO, no DMA): RX FIFO at 0x280 (unit 16B -> 0x28). It used to share 0x40
++	 * with EP1 IN: on this MTU3 TX and RX FIFOs are one SRAM, so every received command
++	 * overwrote the head of the next reply (host saw "help" in place of "\r\nCom") and the
++	 * garbled replies came back as input. TX1 0x40-0x240, TX2 0x240-0x250, RX1 0x280-0x480.
++	 */
+ 	u_wr32(g_usb.mac, U3D_RX1CSR0, (uint32_t)maxp);
+ 	u_wr32(g_usb.mac, U3D_RX1CSR1, (2u << 4)); /* BULK */
+-	u_wr32(g_usb.mac, U3D_RX1CSR2, (seg << 16) | 4u);
++	u_wr32(g_usb.mac, U3D_RX1CSR2, (seg << 16) | 0x28u);
++	printf("ANSUZ USB: bulk maxp=%u fifo ep0=%x tx=%x rx=%x info=%x\n", maxp,
++	    u_rd32(g_usb.mac, 0x0C04u), u_rd32(g_usb.mac, 0x0C08u), u_rd32(g_usb.mac, 0x0C0Cu),
++	    u_rd32(g_usb.mac, 0x0C10u));
+ 
+ 	/* EP2 IN Interrupt (16B): TX FIFO at 0x240 (unit 16B -> 0x24) */
+ 	u_wr32(g_usb.mac, U3D_TX2CSR0, 16u);
