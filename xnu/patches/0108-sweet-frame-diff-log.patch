@@ -1,0 +1,129 @@
+From: ios-ansuz
+Subject: [PATCH] SweetFB: log which screen area changes per present
+
+0107 showed backboardd presenting 10 frames/s on an idle home screen.
+Sample the panel copy on a 6-pixel grid after each present, compare with
+the previous one, log the changed bounding box (600 presents max) and
+count unchanged presents (shown in AnsuzGPU's RATE line).
+
+diff --git a/iokit/Kernel/arm/AnsuzGPU.cpp b/iokit/Kernel/arm/AnsuzGPU.cpp
+index b5f4443..70bcafc 100644
+--- a/iokit/Kernel/arm/AnsuzGPU.cpp
++++ b/iokit/Kernel/arm/AnsuzGPU.cpp
+@@ -227,13 +227,13 @@ submit_stat_account(uint64_t pre, uint64_t wait, uint64_t post, uint64_t preByte
+  * uptimes means the GPU was idle that long.
+  */
+ extern "C" {
+-	extern uint32_t sweet_fb_presents;
++	extern uint32_t sweet_fb_presents, sweet_fb_same;
+ 	void proc_selfname(char *buf, int size);
+ 	int proc_selfpid(void);
+ }
+ static struct {
+ 	uint64_t start, preAbs;
+-	uint32_t n, presents0;
++	uint32_t n, presents0, same0;
+ 	struct { int pid; uint32_t n; char name[17]; } p[8];
+ } sRate;
+ 
+@@ -244,6 +244,7 @@ rate_account(uint64_t preAbs)
+ 	if (sRate.start == 0) {
+ 		sRate.start = now;
+ 		sRate.presents0 = sweet_fb_presents;
++		sRate.same0 = sweet_fb_same;
+ 	}
+ 	sRate.n++;
+ 	sRate.preAbs += preAbs;
+@@ -271,9 +272,9 @@ rate_account(uint64_t preAbs)
+ 			break;
+ 		}
+ 	}
+-	IOLog("ANSUZ GPU: RATE t=%llus %u.%u s: submits %u (%u/s), presents %u, pre-maint %llu ms;%s\n",
++	IOLog("ANSUZ GPU: RATE t=%llus %u.%u s: submits %u (%u/s), presents %u (%u unchanged), pre-maint %llu ms;%s\n",
+ 	    abs_to_us(now) / 1000000ull, (uint32_t)(us / 1000000ull), (uint32_t)(us / 100000ull % 10u),
+-	    sRate.n, (uint32_t)(sRate.n * 1000000ull / us), sweet_fb_presents - sRate.presents0,
++	    sRate.n, (uint32_t)(sRate.n * 1000000ull / us), sweet_fb_presents - sRate.presents0, sweet_fb_same - sRate.same0,
+ 	    abs_to_us(sRate.preAbs) / 1000ull, top);
+ 	bzero(&sRate, sizeof(sRate));
+ }
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 92f223c..fb23cdd 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -147,6 +147,7 @@ public:
+ 	void scanMtkDsi();
+ 	void kickMtkDsiTe();
+ 	void ovlDumpAndClean();
++	void diffFrame(uint32_t swapId);
+ 	int32_t waitMtkDsiTe(uint32_t timeoutUs);
+ 	bool          fTeSync;        /* wait for the panel's TE before a transfer */
+ 	uint64_t      fTeLast;        /* mach time of the last TE seen */
+@@ -298,7 +299,55 @@ AppleCLCD::dumpMtkDsi(const char *tag)
+  * 0-3) of every enabled layer whose address (0xf40 + 0x20 * n) is not the framebuffer, provided
+  * some layer does show the framebuffer.
+  */
+-extern "C" { uint32_t sweet_fb_presents = 0; }   /* panel copies, read by AnsuzGPU's RATE log */
++extern "C" { uint32_t sweet_fb_presents = 0, sweet_fb_same = 0; }   /* panel copies / unchanged ones, read by AnsuzGPU's RATE log */
++
++/*
++ * Heat hunt: which part of the screen changes on each present. Samples the panel copy every 6th
++ * pixel in both directions, compares with the previous present, logs the bounding box of changed
++ * samples (panel pixels) for up to 600 presents, and counts presents with no change.
++ */
++#define SWEET_DIFF_STEP 6u
++void
++AppleCLCD::diffFrame(uint32_t swapId)
++{
++	static uint32_t *snap = NULL;
++	static uint32_t logged = 0;
++	uint32_t gw = fWidth / SWEET_DIFF_STEP, gh = fHeight / SWEET_DIFF_STEP;
++	if (snap == NULL) {
++		snap = (uint32_t *)IOMallocZeroData((vm_size_t)gw * gh * 4u);
++		if (snap == NULL) {
++			return;
++		}
++	}
++	uint32_t x0 = gw, y0 = gh, x1 = 0, y1 = 0, n = 0;
++	for (uint32_t gy = 0; gy < gh; gy++) {
++		const uint32_t *row = (const uint32_t *)(fPixels + (uint64_t)gy * SWEET_DIFF_STEP * fRowBytes);
++		uint32_t *sr = snap + (uint64_t)gy * gw;
++		for (uint32_t gx = 0; gx < gw; gx++) {
++			uint32_t v = row[gx * SWEET_DIFF_STEP];
++			if (v != sr[gx]) {
++				sr[gx] = v;
++				n++;
++				x0 = gx < x0 ? gx : x0;
++				x1 = gx > x1 ? gx : x1;
++				y0 = gy < y0 ? gy : y0;
++				y1 = gy > y1 ? gy : y1;
++			}
++		}
++	}
++	if (n == 0) {
++		sweet_fb_same++;
++	}
++	if (logged < 600u) {
++		logged++;
++		if (n == 0) {
++			IOLog("SWEET DIFF swap %u: no change\n", swapId);
++		} else {
++			IOLog("SWEET DIFF swap %u: %u samples, box %u,%u-%u,%u\n", swapId, n,
++			    x0 * SWEET_DIFF_STEP, y0 * SWEET_DIFF_STEP, x1 * SWEET_DIFF_STEP, y1 * SWEET_DIFF_STEP);
++		}
++	}
++}
+ 
+ void
+ AppleCLCD::ovlDumpAndClean()
+@@ -587,6 +636,11 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		sweet_gpu_display_lock_idle(30000u);   /* async GPU jobs: copy only while none runs */
+ 		fb->present(rec);
+ 		sweet_fb_presents++;
++		{
++			uint32_t swapId;
++			memcpy(&swapId, rec + 0x50, 4);
++			fb->diffFrame(swapId);
++		}
+ 		sweet_gpu_display_unlock();
+ 		fb->kickMtkDsiTe();
+ 		/* Frame on the panel: this swap and every earlier one are complete (SwapWait). */
