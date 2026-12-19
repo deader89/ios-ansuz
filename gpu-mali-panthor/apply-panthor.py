@@ -507,3 +507,15 @@ patch_file(
     "    pthread_mutex_unlock(&g_surf_lock);\n"
     "    if (i < 0) { close(fd); return -1; }\n",
 )
+
+
+# 9. Mesa 0005's "idle by submit sequence" shortcut (panfrost_bo_wait answers without asking the kernel once
+#    bo->xnu_seq <= dev->xnu_done_seq) numbers submits only in pan_jm.c (Job Manager GPUs). On CSF (panthor)
+#    every BO keeps xnu_seq 0 and xnu_done_seq stays 0, so 0 <= 0 made EVERY unshared BO "idle" at once.
+#    Harmless while each GROUP_SUBMIT waited for its job; with asynchronous submits (kernel 0100+) Mesa reused
+#    memory under running jobs and the GPU hung. Apply the shortcut only to BOs a submit has numbered.
+patch_file(
+    "mesa/patches/0005-panfrost-xnu-fences-idle-seq.patch",
+    "+   if (!(bo->flags & PAN_BO_SHARED) && bo->dev->xnu_idle_seq &&\n",
+    "+   if (!(bo->flags & PAN_BO_SHARED) && bo->dev->xnu_idle_seq && bo->xnu_seq &&\n",
+)
