@@ -1,0 +1,67 @@
+From: ios-ansuz
+Subject: [PATCH] AnsuzGPU: break down the pre-submit cache maintenance
+
+0107 showed up to 2.8 s of pre-submit cache maintenance per 10 s while
+swiping. Log per submit, with SUBMITSTAT: BOs and pages scanned for
+CPU-touched pages, time spent cleaning+clearing touched pages (the rest
+of 'pre' is the scan), and bytes cleaned for whole BOs without page
+tracking.
+
+diff --git a/iokit/Kernel/arm/AnsuzGPU.cpp b/iokit/Kernel/arm/AnsuzGPU.cpp
+index 70bcafc..fa0edcf 100644
+--- a/iokit/Kernel/arm/AnsuzGPU.cpp
++++ b/iokit/Kernel/arm/AnsuzGPU.cpp
+@@ -183,6 +183,9 @@ static struct {
+ 	uint64_t waitAbs, maxInflight;
+ } sAsyncStat;
+ 
++/* heat hunt: pre-submit pages scanned / BOs scanned / whole-BO cleans, logged with SUBMITSTAT */
++static struct { uint64_t pages, bos, wholeBytes, cleanAbs; } sPreScan;
++
+ static void
+ submit_stat_account(uint64_t pre, uint64_t wait, uint64_t post, uint64_t preBytes, uint64_t postBytes, bool spinHit)
+ {
+@@ -216,6 +219,9 @@ submit_stat_account(uint64_t pre, uint64_t wait, uint64_t post, uint64_t preByte
+ 		    sAsyncStat.waits, sAsyncStat.waits ? abs_to_us(sAsyncStat.waitAbs) / sAsyncStat.waits : 0ull,
+ 		    sAsyncStat.waitTimeouts, sAsyncStat.ringWaits, sAsyncStat.depWaits, sAsyncStat.idleWaits,
+ 		    sAsyncStat.serialWaits, sAsyncStat.maxInflight);
++		IOLog("ANSUZ GPU: PRESCAN per submit: %llu BOs, %llu pages scanned, clean+clear %llu us, whole-BO cleans %llu KB\n",
++		    sPreScan.bos / n, sPreScan.pages / n, abs_to_us(sPreScan.cleanAbs) / n, (sPreScan.wholeBytes / n) >> 10);
++		bzero(&sPreScan, sizeof(sPreScan));
+ 		bzero(&sAsyncStat, sizeof(sAsyncStat));
+ 		bzero(&sSubmitStat, sizeof(sSubmitStat));
+ 	}
+@@ -469,13 +475,17 @@ static uint64_t
+ bo_pre_refmod(AnsuzBO *bo)
+ {
+ 	uint64_t bytes = 0;
++	sPreScan.pages += bo->npages;
++	sPreScan.bos++;
+ 	for (uint32_t i = 0; i < bo->npages; i++) {
+ 		ppnum_t pn = bo->pages[i];
+ 		if (bo->tracked && (pmap_get_refmod(pn) & (kRefmodReferenced | kRefmodModified)) == 0u) {
+ 			continue;
+ 		}
++		uint64_t c0 = mach_absolute_time();
+ 		pmap_clear_refmod_options(pn, kRefmodReferenced | kRefmodModified, kPmapOptFFWired, NULL);
+ 		pa_cache_op(ptoa_64(pn), page_size, true);
++		sPreScan.cleanAbs += mach_absolute_time() - c0;
+ 		bytes += page_size;
+ 	}
+ 	bo->tracked = true;
+@@ -2502,6 +2512,7 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 					uintptr_t kva = fState->bos[b].surface->kernelAddress();
+ 					if (kva != 0) {
+ 						m_dcache_clean((vm_offset_t)kva, (size_t)fState->bos[b].size);
++						sPreScan.wholeBytes += fState->bos[b].size;
+ 						preBytes += fState->bos[b].size;
+ 					}
+ 				} else if (fState->bos[b].mem != NULL && fState->bos[b].cpuMapped) {
+@@ -2512,6 +2523,7 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 					IOBufferMemoryDescriptor *bmd = OSDynamicCast(IOBufferMemoryDescriptor, fState->bos[b].mem);
+ 					if (bmd != NULL) {
+ 						m_dcache_clean((vm_offset_t)bmd->getBytesNoCopy(), (size_t)fState->bos[b].size);
++						sPreScan.wholeBytes += fState->bos[b].size;
+ 						preBytes += fState->bos[b].size;
+ 					}
+ 				}
