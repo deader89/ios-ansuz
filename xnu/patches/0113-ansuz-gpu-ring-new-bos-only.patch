@@ -1,0 +1,53 @@
+From: ios-ansuz
+Subject: [PATCH] AnsuzGPU: with the ring, scan only untracked BOs
+
+0112 on the phone: pre-submit 590-710 us -> 43-208 us per submit, but
+20-27% of submits still did a full scan because the client had created,
+imported or mapped a BO. Tracked BOs report their dirty pages through
+the ring, so after such an event only the BOs not yet tracked need the
+page scan; every BO is scanned only after a ring overflow.
+
+diff --git a/iokit/Kernel/arm/AnsuzGPU.cpp b/iokit/Kernel/arm/AnsuzGPU.cpp
+index dc899f2..779638d 100644
+--- a/iokit/Kernel/arm/AnsuzGPU.cpp
++++ b/iokit/Kernel/arm/AnsuzGPU.cpp
+@@ -2628,13 +2628,15 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 			 * touched by the GPU, so they need no CPU cache maintenance.
+ 			 */
+ 			uint64_t tPre0 = mach_absolute_time(), preBytes = 0;
+-			bool ringOn = ring_ready(), full = true;
++			bool ringOn = ring_ready(), full = true, all = true;
+ 			if (ringOn) {
+ 				bool overflow = false;
+ 				uint32_t rp = 0;
+ 				preBytes += ring_drain(&overflow, &rp);
+ 				sPreScan.ringPages += rp;
+-				full = overflow || fState->needFull || fState->hasWholeBOs || fState->fullGen != sFullGen;
++				/* tracked BOs report their dirty pages through the ring: only an overflow needs them all */
++				all = overflow || fState->fullGen != sFullGen;
++				full = all || fState->needFull || fState->hasWholeBOs;
+ 			}
+ 			if (full) {
+ 				sPreScan.fulls++;
+@@ -2648,7 +2650,9 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 				}
+ 				if (fState->bos[b].surface != NULL) {
+ 					if (fState->bos[b].pages != NULL) {
+-						preBytes += bo_pre_refmod(&fState->bos[b]);
++						if (all || !fState->bos[b].tracked) {
++							preBytes += bo_pre_refmod(&fState->bos[b]);
++						}
+ 						continue;
+ 					}
+ 					uintptr_t kva = fState->bos[b].surface->kernelAddress();
+@@ -2660,7 +2664,9 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 					}
+ 				} else if (fState->bos[b].mem != NULL && fState->bos[b].cpuMapped) {
+ 					if (fState->bos[b].pages != NULL) {
+-						preBytes += bo_pre_refmod(&fState->bos[b]);
++						if (all || !fState->bos[b].tracked) {
++							preBytes += bo_pre_refmod(&fState->bos[b]);
++						}
+ 						continue;
+ 					}
+ 					IOBufferMemoryDescriptor *bmd = OSDynamicCast(IOBufferMemoryDescriptor, fState->bos[b].mem);
