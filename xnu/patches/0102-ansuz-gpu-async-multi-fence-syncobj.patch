@@ -1,0 +1,241 @@
+From: ios-ansuz
+Subject: [PATCH] Mali-G615 async submit: syncobjs wait for every queue that signals them
+
+0101 booted, then froze after a few swipes: a job stopped mid-ring with an
+MMU execute translation fault on the shared address space, every later
+group failed with CS_UNRECOVERABLE (0x41) and SpringBoard hung.
+
+Mesa signals one VM timeline syncobj from every context (group) on the
+device, and the shim drops timeline points. With one pending fence per
+syncobj the last signaller replaced the earlier one, so a buffer wait on
+the VM timeline only watched the newest queue: Mesa reused memory another
+group's job was still executing.
+
+- A syncobj now holds up to four (queue, sequence) fences and signals once
+  all are reached: signal ops and transfers add fences, reset/signal clear
+  them, group destroy drops the destroyed queues' fences, dependency waits
+  cover every fence on another queue. Waiting for the superset is safe.
+- After a stuck-queue dump, an MMU fault on the address space is cleared
+  and the AS unlocked, so the other groups keep running (the faulting group
+  stays timed out).
+
+diff --git a/iokit/Kernel/arm/AnsuzGPU.cpp b/iokit/Kernel/arm/AnsuzGPU.cpp
+index ebf6e5b..bddb702 100644
+--- a/iokit/Kernel/arm/AnsuzGPU.cpp
++++ b/iokit/Kernel/arm/AnsuzGPU.cpp
+@@ -534,10 +534,15 @@ struct AnsuzSyncobj {
+ 	bool        used;
+ 	bool        signaled;
+ 	uint64_t    value;
+-	/* async: signals when the queue's sync counter reaches pseq (value becomes pvalue) */
++	/*
++	 * async: signals once every queue in pq[] has reached its pseq[] (value becomes pvalue).
++	 * Fences accumulate: Mesa signals one VM timeline syncobj from every context (group) and
++	 * the shim drops timeline points, so waiting for all of them is the safe superset.
++	 */
+ 	bool        pending;
+-	AnsuzQueue *pq;
+-	uint64_t    pseq;
++	uint32_t    pn;
++	AnsuzQueue *pq[4];
++	uint64_t    pseq[4];
+ 	uint64_t    pvalue;
+ };
+ 
+@@ -558,7 +563,20 @@ queue_done(AnsuzQueue *qu)
+ static bool
+ sync_resolve(AnsuzSyncobj *so)
+ {
+-	if (so->pending && so->pq != NULL && so->pq->syncMD != NULL && queue_done(so->pq) >= so->pseq) {
++	if (!so->pending) {
++		return true;
++	}
++	uint32_t k = 0;
++	for (uint32_t i = 0; i < so->pn; i++) {
++		AnsuzQueue *qu = so->pq[i];
++		if (qu != NULL && qu->syncMD != NULL && queue_done(qu) < so->pseq[i]) {
++			so->pq[k] = qu;
++			so->pseq[k] = so->pseq[i];
++			k++;
++		}
++	}
++	so->pn = k;
++	if (k == 0u) {
+ 		so->pending = false;
+ 		so->signaled = true;
+ 		so->value = so->pvalue;
+@@ -567,13 +585,54 @@ sync_resolve(AnsuzSyncobj *so)
+ }
+ 
+ static void
+-sync_set_pending(AnsuzSyncobj *so, AnsuzQueue *qu, uint64_t seq, uint64_t value)
++sync_clear(AnsuzSyncobj *so)
+ {
++	so->pending = false;
++	so->pn = 0;
++}
++
++static bool queue_wait_seq(AnsuzQueue *qu, uint64_t seq, uint32_t timeoutMs);
++
++/* Add "signals when qu reaches seq" to the syncobj's fences. */
++static void
++sync_add(AnsuzSyncobj *so, AnsuzQueue *qu, uint64_t seq, uint64_t value)
++{
++	(void)sync_resolve(so);
++	if (!so->pending) {
++		so->pn = 0;
++		so->pvalue = 0;
++	}
++	if (value > so->pvalue) {
++		so->pvalue = value;
++	}
+ 	so->pending = true;
+-	so->pq = qu;
+-	so->pseq = seq;
+-	so->pvalue = value;
+ 	so->signaled = false;
++	for (uint32_t i = 0; i < so->pn; i++) {
++		if (so->pq[i] == qu) {
++			if (seq > so->pseq[i]) {
++				so->pseq[i] = seq;
++			}
++			return;
++		}
++	}
++	if (so->pn == 4u) {
++		/* full: wait for the first fence and drop it */
++		(void)queue_wait_seq(so->pq[0], so->pseq[0], 1000u);
++		for (uint32_t i = 1; i < 4u; i++) {
++			so->pq[i - 1u] = so->pq[i];
++			so->pseq[i - 1u] = so->pseq[i];
++		}
++		so->pn = 3;
++	}
++	so->pq[so->pn] = qu;
++	so->pseq[so->pn] = seq;
++	so->pn++;
++}
++
++static void
++sync_set_pending(AnsuzSyncobj *so, AnsuzQueue *qu, uint64_t seq, uint64_t value)
++{
++	sync_add(so, qu, seq, value);
+ 	(void)sync_resolve(so);
+ }
+ 
+@@ -599,15 +658,14 @@ queue_wait_seq(AnsuzQueue *qu, uint64_t seq, uint32_t timeoutMs)
+ 	return queue_done(qu) >= seq;
+ }
+ 
+-/* CS / CSG / AS state of a stuck queue (first 12 calls). REQ vs ACK shows unserviced events. */
++/* CS / CSG / AS state of a stuck queue (logged for the first 12) and AS fault recovery. REQ vs ACK shows unserviced events. */
+ static void
+ queue_dump(AnsuzGroup *g, uint32_t qi, AnsuzQueue *qu, AnsuzVM *vm, const char *why)
+ {
+ 	static uint32_t sDumps = 0;
+-	if (sDumps >= 12u || g->csgSlot < 0) {
++	if (g->csgSlot < 0) {
+ 		return;
+ 	}
+-	sDumps++;
+ 	struct ansuz_gpu_hw *hw = ansuz_gpu_get_hw();
+ 	uint32_t csgOff = 0x1000u + (uint32_t)g->csgSlot * hw->glb_group_stride;
+ 	volatile uint32_t *csgCtrl = (volatile uint32_t *)(hw->shared_va + csgOff);
+@@ -646,6 +704,14 @@ queue_dump(AnsuzGroup *g, uint32_t qi, AnsuzQueue *qu, AnsuzVM *vm, const char *
+ 	uint32_t asSlot = (vm && vm->asSlot >= 0) ? (uint32_t)vm->asSlot : 1u;
+ 	uint32_t fs = m_rd32(hw->mali, MALI_AS_BASE(asSlot) + MALI_AS_FAULTSTATUS);
+ 	uint64_t fa = m_rd64(hw->mali, MALI_AS_BASE(asSlot) + MALI_AS_FAULTADDR_LO);
++	if ((fs & 0xffu) != 0u && vm != NULL && vm->asSlot >= 0) {
++		/* MMU fault: clear it and unlock the AS (the faulting group stays timed out) */
++		m_wr32(hw->mali, 0x2004u, (1u << asSlot) | (1u << (asSlot + 16u)));
++		m_wr32(hw->mali, MALI_AS_BASE(asSlot) + MALI_AS_COMMAND, 3u /* UNLOCK */);
++	}
++	if (sDumps++ >= 12u) {
++		return;
++	}
+ 	IOLog("ANSUZ GPU: %s csg=%d q=%u csgreq/ack=0x%x/0x%x seq=%llu/%llu ins=%llu ext=%llu req/ack=0x%x/0x%x cmd=0x%llx wait=0x%x st=0x%x blk=0x%x flt=0x%x(0x%llx) fat=0x%x(0x%llx) heap=0x%llx as%u=0x%x@0x%llx\n",
+ 	    why, g->csgSlot, qi, csgReq, csgAck, queue_done(qu), qu->syncSeq, qu->insert, ext, creq, cack,
+ 	    ccmd, cwait, cst, cblk, cfault, cfinfo, cfatal, cfati, heap, asSlot, fs, fa);
+@@ -2143,10 +2209,13 @@ AnsuzGPUUserClient::groupDestroyLocked(uint32_t gid)
+ 		queue_unregister(&g->queues[q]);
+ 		for (uint32_t i = 0; i < kMaxSyncobjs; i++) {
+ 			AnsuzSyncobj *so = &fState->syncs[i];
+-			if (so->used && so->pending && so->pq == &g->queues[q]) {
+-				so->pending = false;
+-				so->signaled = true;
+-				so->value = so->pvalue;
++			if (so->used && so->pending) {
++				for (uint32_t k = 0; k < so->pn; k++) {
++					if (so->pq[k] == &g->queues[q]) {
++						so->pq[k] = NULL;   /* resolves as done */
++					}
++				}
++				(void)sync_resolve(so);
+ 			}
+ 		}
+ 	}
+@@ -2236,10 +2305,14 @@ AnsuzGPUUserClient::selGroupSubmit(struct panthor_group_submit *a)
+ 				    (sop.flags & PANTHOR_SYNC_OP_SIGNAL) == 0u &&
+ 				    sop.handle > 0u && sop.handle <= kMaxSyncobjs && fState->syncs[sop.handle - 1u].used) {
+ 					AnsuzSyncobj *so = &fState->syncs[sop.handle - 1u];
+-					if (!sync_resolve(so) && so->pq != qu) {
+-						sAsyncStat.depWaits++;
+-						if (!queue_wait_seq(so->pq, so->pseq, 1000u)) {
+-							IOLog("ANSUZ GPU: ASYNC dependency timeout (syncobj %u)\n", sop.handle);
++					if (!sync_resolve(so)) {
++						for (uint32_t k = 0; k < so->pn; k++) {
++							if (so->pq[k] != qu && so->pq[k] != NULL) {
++								sAsyncStat.depWaits++;
++								if (!queue_wait_seq(so->pq[k], so->pseq[k], 1000u)) {
++									IOLog("ANSUZ GPU: ASYNC dependency timeout (syncobj %u)\n", sop.handle);
++								}
++							}
+ 						}
+ 						(void)sync_resolve(so);
+ 					}
+@@ -2644,7 +2717,7 @@ AnsuzGPUUserClient::selSyncobjReset(struct panthor_syncobj_array *a)
+ 		if (copyin((user_addr_t)(a->handles + (uint64_t)i * 4u), &h, 4u) == 0 &&
+ 		    h > 0u && h <= kMaxSyncobjs && fState->syncs[h - 1u].used) {
+ 			fState->syncs[h - 1u].signaled = false;
+-			fState->syncs[h - 1u].pending = false;
++			sync_clear(&fState->syncs[h - 1u]);
+ 		}
+ 	}
+ 	return kIOReturnSuccess;
+@@ -2658,7 +2731,7 @@ AnsuzGPUUserClient::selSyncobjSignal(struct panthor_syncobj_array *a)
+ 		if (copyin((user_addr_t)(a->handles + (uint64_t)i * 4u), &h, 4u) == 0 &&
+ 		    h > 0u && h <= kMaxSyncobjs && fState->syncs[h - 1u].used) {
+ 			fState->syncs[h - 1u].signaled = true;
+-			fState->syncs[h - 1u].pending = false;
++			sync_clear(&fState->syncs[h - 1u]);
+ 		}
+ 	}
+ 	return kIOReturnSuccess;
+@@ -2672,13 +2745,20 @@ AnsuzGPUUserClient::selSyncobjTransfer(struct panthor_syncobj_transfer *a)
+ 		return kIOReturnBadArgument;
+ 	}
+ 	AnsuzSyncobj *src = &fState->syncs[a->src_handle - 1u], *dst = &fState->syncs[a->dst_handle - 1u];
+-	(void)sync_resolve(src);
+-	dst->signaled = src->signaled;
+-	dst->value = src->value;
+-	dst->pending = src->pending;
+-	dst->pq = src->pq;
+-	dst->pseq = src->pseq;
+-	dst->pvalue = src->pvalue;
++	/* Transfers add the source's fences (timeline points are dropped: wait for the superset). */
++	if (src == dst) {
++		return kIOReturnSuccess;
++	}
++	if (!sync_resolve(src)) {
++		for (uint32_t k = 0; k < src->pn; k++) {
++			if (src->pq[k] != NULL) {
++				sync_add(dst, src->pq[k], src->pseq[k], src->pvalue);
++			}
++		}
++	} else if (sync_resolve(dst)) {
++		dst->signaled = src->signaled;
++		dst->value = src->value;
++	}
+ 	return kIOReturnSuccess;
+ }
+ 
