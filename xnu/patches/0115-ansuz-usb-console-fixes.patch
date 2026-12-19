@@ -1,0 +1,212 @@
+From: ios-ansuz
+Subject: [PATCH] ansuz USB console: no echo ping-pong, adaptive polling, dump
+
+Seen on the desktop: rx and tx counters climbing in lockstep and no log
+stream arriving while stream=1. A host that echoes our output back (a
+tty with ECHO on, ModemManager probing a new ACM port) feeds the prompt
+and the "unknown cmd" text back in as commands: a ping-pong that never
+ends and keeps the TX queue full. The poll thread also woke every 2 ms
+when configured and every 5 ms with no cable at all.
+
+- No reply to an empty line; at most one "unknown cmd" per 2 s; the
+  prompt only after a known command.
+- New command "dump": the whole log ring from its oldest byte, then live
+  (fetch the log without rebooting to recovery).
+- Log streaming moves up to 2 KB per poll (was 256 bytes).
+- Adaptive polling: 1 ms while anything happens and ~1 s after, then
+  20 ms while configured or with VBUS, 200 ms with no cable.
+
+diff --git a/bsd/dev/ansuz_usb.c b/bsd/dev/ansuz_usb.c
+index 96d97a2..bbbec54 100644
+--- a/bsd/dev/ansuz_usb.c
++++ b/bsd/dev/ansuz_usb.c
+@@ -25,6 +25,7 @@ extern uint64_t sweet_log_position(void);
+ extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
+ 
+ void ansuz_usb_init(void);
++bool ansuz_usb_is_connected(void);
+ 
+ /* Physical addresses (MT6878) */
+ #define MTU3_MAC_PA          0x11201000ULL
+@@ -302,17 +303,24 @@ parse_hex(const char *s)
+ 	return v;
+ }
+ 
++/*
++ * No reply to an empty line, and at most one "unknown cmd" per 2 s: a host that echoes our output
++ * back (a tty with ECHO on, ModemManager probing the port) otherwise feeds the prompt and the
++ * error text back in as new commands, a ping-pong that never ends and fills the TX queue.
++ */
++static uint64_t g_usb_last_unknown;
++
+ static void
+ usb_exec_cmd(const char *line)
+ {
+ 	char out[256];
++	bool known = true;
+ 	while (*line == ' ') { line++; }
+ 	if (*line == '\0') {
+-		txq_puts("ansuz> ");
+ 		return;
+ 	}
+ 	if (strcmp(line, "help") == 0) {
+-		txq_puts("Commands: help | info | log | tail | rd <pa> | wr <pa> <val> | reboot\r\n");
++		txq_puts("Commands: help | info | log | dump | tail | rd <pa> | wr <pa> <val> | reboot\r\n");
+ 	} else if (strcmp(line, "info") == 0) {
+ 		snprintf(out, sizeof(out),
+ 		    "ansuz-usb: maxp=%u cfg=%d dtr=%d stream=%d rst=%u setup=%u rx=%u tx=%u log_total=%llu\r\n",
+@@ -320,6 +328,13 @@ usb_exec_cmd(const char *line)
+ 		    g_usb.stream_log ? 1 : 0, g_usb.resets, g_usb.setups,
+ 		    g_usb.rx_pkts, g_usb.tx_pkts, (unsigned long long)sweet_log_position());
+ 		txq_puts(out);
++	} else if (strcmp(line, "dump") == 0) {
++		/* the whole log ring from its oldest byte (sweet_log_copy clamps 0 to the ring start), then live */
++		uint64_t tot = sweet_log_position();
++		g_usb.log_pos = 0;
++		g_usb.stream_log = true;
++		snprintf(out, sizeof(out), "dump: log total %llu bytes, sending the ring, then live\r\n", (unsigned long long)tot);
++		txq_puts(out);
+ 	} else if (strcmp(line, "log") == 0) {
+ 		g_usb.stream_log = !g_usb.stream_log;
+ 		snprintf(out, sizeof(out), "live log stream: %s\r\n", g_usb.stream_log ? "ON" : "OFF");
+@@ -377,9 +392,17 @@ usb_exec_cmd(const char *line)
+ 			u_wr32(g_usb.toprgu, 0x14u, 0x1209u);
+ 		}
+ 	} else {
+-		txq_puts("unknown cmd (try 'help')\r\n");
++		known = false;
++		uint64_t now = mach_absolute_time(), twoS = 0;
++		nanoseconds_to_absolutetime(2ull * NSEC_PER_SEC, &twoS);
++		if (now - g_usb_last_unknown > twoS) {
++			g_usb_last_unknown = now;
++			txq_puts("unknown cmd (try 'help')\r\n");
++		}
++	}
++	if (known) {
++		txq_puts("ansuz> ");
+ 	}
+-	txq_puts("ansuz> ");
+ }
+ 
+ static void
+@@ -539,12 +562,15 @@ ep0_handle_setup(void)
+ 	u_wr32(g_usb.mac, U3D_EP0CSR, csr | EP0_SETUPPKTRDY | EP0_SENDSTALL);
+ }
+ 
+-static void
++/* one poll of the controller; returns true if anything happened (for adaptive polling) */
++static bool
+ usb_poll_once(void)
+ {
++	bool busy = false;
+ 	/* Check USB bus reset */
+ 	uint32_t intr = u_rd32(g_usb.mac, U3D_COMMON_USB_INTR);
+ 	if (intr != 0) {
++		busy = true;
+ 		u_wr32(g_usb.mac, U3D_COMMON_USB_INTR, intr);
+ 		if (intr & RESET_INTR) {
+ 			g_usb.resets++;
+@@ -559,6 +585,9 @@ usb_poll_once(void)
+ 
+ 	/* Poll EP0 */
+ 	uint32_t csr0 = u_rd32(g_usb.mac, U3D_EP0CSR);
++	if ((csr0 & (EP0_SENTSTALL | EP0_SETUPPKTRDY | EP0_RXPKTRDY)) != 0 || g_usb.ep0_st != EP0_IDLE) {
++		busy = true;
++	}
+ 	if (csr0 & EP0_SENTSTALL) {
+ 		u_wr32(g_usb.mac, U3D_EP0CSR, (csr0 & EP0_W1C_BITS) | EP0_SENTSTALL);
+ 		g_usb.ep0_st = EP0_IDLE;
+@@ -580,12 +609,13 @@ usb_poll_once(void)
+ 	}
+ 
+ 	if (!g_usb.configured) {
+-		return;
++		return busy;
+ 	}
+ 
+ 	/* Poll EP1 OUT (host -> phone) */
+ 	uint32_t rxcsr = u_rd32(g_usb.mac, U3D_RX1CSR0);
+ 	if (rxcsr & RX_RXPKTRDY) {
++		busy = true;
+ 		uint32_t cnt = (u_rd32(g_usb.mac, U3D_RX1CSR3) >> 16) & 0xFFFFu;
+ 		uint8_t buf[512];
+ 		if (cnt > sizeof(buf)) { cnt = (uint32_t)sizeof(buf); }
+@@ -615,14 +645,19 @@ usb_poll_once(void)
+ 
+ 	/* Stream live SWEETLOG into txq when DTR is active and stream_log is enabled */
+ 	if (g_usb.dtr && g_usb.stream_log) {
+-		char lbuf[256];
+-		uint32_t free_sp = (g_usb.txq_tail + (uint32_t)sizeof(g_usb.txq) - g_usb.txq_head - 1u)
+-		    % (uint32_t)sizeof(g_usb.txq);
+-		if (free_sp > 256u) {
++		char lbuf[512];
++		for (int k = 0; k < 4; k++) {   /* up to 2 KB per poll */
++			uint32_t free_sp = (g_usb.txq_tail + (uint32_t)sizeof(g_usb.txq) - g_usb.txq_head - 1u)
++			    % (uint32_t)sizeof(g_usb.txq);
++			if (free_sp <= sizeof(lbuf)) {
++				break;
++			}
+ 			uint32_t n = sweet_log_copy(&g_usb.log_pos, lbuf, (uint32_t)sizeof(lbuf));
+-			if (n > 0) {
+-				txq_put(lbuf, n);
++			if (n == 0) {
++				break;
+ 			}
++			txq_put(lbuf, n);
++			busy = true;
+ 		}
+ 	}
+ 
+@@ -639,6 +674,7 @@ usb_poll_once(void)
+ 				g_usb.txq_tail = (g_usb.txq_tail + 1u) % (uint32_t)sizeof(g_usb.txq);
+ 			}
+ 			fifo_write(g_usb.mac, U3D_FIFO1, pkt, chunk);
++			busy = true;
+ 			u_wr32(g_usb.mac, U3D_TX1CSR0, (txcsr & TX_W1C_BITS) | TX_TXPKTRDY);
+ 			g_usb.tx_pkts++;
+ 			g_usb.tx_need_zlp = (chunk == g_usb.bulk_maxp) && (avail == chunk);
+@@ -646,7 +682,10 @@ usb_poll_once(void)
+ 			u_wr32(g_usb.mac, U3D_TX1CSR0, (txcsr & TX_W1C_BITS) | TX_TXPKTRDY);
+ 			g_usb.tx_need_zlp = false;
+ 		}
++	} else {
++		busy = true;   /* a packet is still waiting for the host */
+ 	}
++	return busy;
+ }
+ 
+ static void
+@@ -721,9 +760,18 @@ ansuz_usb_thread(__unused void *arg, __unused wait_result_t wr)
+ 	    u_rd32(g_usb.xsphy, XSP_U2PHYDTM1),
+ 	    u_rd32(g_usb.xsphy, XSP_USBPHYACR6));
+ 
+-	uint32_t ticks = 0;
++	/*
++	 * Adaptive polling (the old loop woke every 2 ms connected / 5 ms not, 200-500 times a second
++	 * even with no cable): 1 ms while anything happens and for ~1 s after, then 20 ms while
++	 * configured or with VBUS present, 200 ms with no cable.
++	 */
++	uint32_t ticks = 0, quiet = 0;
+ 	for (;;) {
+-		usb_poll_once();
++		if (usb_poll_once()) {
++			quiet = 0;
++		} else if (quiet < 1000000u) {
++			quiet++;
++		}
+ 		ticks++;
+ 		if (ticks == 1000u) {
+ 			printf("ANSUZ USB: +5s rst=%u setup=%u cfg=%d ep0=%08x dc=%08x pwr=%08x\n",
+@@ -732,7 +780,11 @@ ansuz_usb_thread(__unused void *arg, __unused wait_result_t wr)
+ 			    u_rd32(g_usb.mac, U3D_DEVICE_CONF),
+ 			    u_rd32(g_usb.mac, U3D_POWER_MANAGEMENT));
+ 		}
+-		usb_msleep(g_usb.configured ? 2u : 5u);
++		uint32_t ms = 1u;
++		if (quiet > 1000u) {
++			ms = (g_usb.configured || ansuz_usb_is_connected()) ? 20u : 200u;
++		}
++		usb_msleep(ms);
+ 	}
+ }
+ 
