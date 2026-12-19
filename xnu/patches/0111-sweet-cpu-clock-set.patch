@@ -1,0 +1,75 @@
+From: ios-ansuz
+Subject: [PATCH] SweetFB: fixed CPU clocks by boot-arg
+
+0110 measured: small cores always at their maximum 2000 MHz, big cores
+fixed at 1400 of 2500 MHz, no DVFS. At 20 s of uptime set fixed clocks
+from boot-args sweetcpu_l / sweetcpu_b (MHz; highest table entry not
+above the request is written to cpufreq-hw PERF_STATE 0x88), then
+measure again at 21 s and 100 s. Domain 1 (big) has ENABLE 0x84 = 0:
+sweetcpu_benable=1 writes 0x101 there first.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index f43f17a..57db7dc 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -388,12 +388,59 @@ sweet_cpuclk_report(const char *tag)
+ 	IOLog("SWEET CPUCLK %s: %u cores online, measured MHz:%s\n", tag, real_ncpus, line);
+ }
+ 
++/*
++ * Fixed clocks by boot-arg, in MHz: sweetcpu_l (small cores, domain 0), sweetcpu_b (big cores,
++ * domain 1). The highest table entry not above the request is written to PERF_STATE (0x88); the
++ * firmware (MCUPM) does the PLL and voltage change. Domain 1 comes up with ENABLE (0x84) = 0:
++ * sweetcpu_benable=1 also writes it with domain 0's value (0x101) first.
++ */
++static void
++sweet_cpuclk_set(int d, uint32_t mhz, bool enable)
++{
++	static const uint64_t kDom[2] = { 0x11bc10ULL, 0x11bd30ULL };
++	vm_offset_t r = ml_io_map(kDom[d], 0x1000);
++	if (!r || mhz == 0) {
++		return;
++	}
++	volatile uint32_t *w = (volatile uint32_t *)r;
++	int idx = -1;
++	for (int i = 0; i < 32; i++) {
++		uint32_t f = w[i] & 0xfffu;
++		if (f != 0 && f <= mhz) {
++			idx = i;   /* table runs from high to low: first entry not above the request */
++			break;
++		}
++	}
++	if (idx < 0) {
++		IOLog("SWEET CPUCLK: domain %d: no table entry <= %u MHz\n", d, mhz);
++		return;
++	}
++	uint32_t en0 = w[0x84 / 4];
++	if (enable && (en0 & 1u) == 0) {
++		w[0x84 / 4] = 0x101u;
++	}
++	w[0x88 / 4] = (uint32_t)idx;
++	__asm__ volatile("dsb sy" ::: "memory");
++	IOLog("SWEET CPUCLK: domain %d -> state %d (%u MHz), enable %08x -> %08x\n", d, idx, w[idx] & 0xfffu,
++	    en0, w[0x84 / 4]);
++}
++
+ static void
+ sweet_cpuclk_thread(void *, wait_result_t)
+ {
++	uint32_t l = 0, b = 0, ben = 0;
++	PE_parse_boot_argn("sweetcpu_l", &l, sizeof(l));
++	PE_parse_boot_argn("sweetcpu_b", &b, sizeof(b));
++	PE_parse_boot_argn("sweetcpu_benable", &ben, sizeof(ben));
+ 	IOSleep(20000);
+ 	sweet_cpuclk_report("t20");
+-	IOSleep(80000);
++	if (l || b) {
++		sweet_cpuclk_set(0, l, false);
++		sweet_cpuclk_set(1, b, ben != 0);
++		IOSleep(1000);
++		sweet_cpuclk_report("t21-set");
++	}
++	IOSleep(79000);
+ 	sweet_cpuclk_report("t100");
+ }
+ 
